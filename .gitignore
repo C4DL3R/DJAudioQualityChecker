@@ -26,3 +26,6 @@ plots/
 
 .DS_Store
 Thumbs.db
+
+# editor workspace files
+*.code-workspace
