@@ -50,7 +50,10 @@
   #results tbody tr { cursor: pointer; }
   #results tbody tr:hover { background: #ffffff06; }
   #results tbody tr.sel { background: #ff5a1f14; }
-  td.file { max-width: 330px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.file { max-width: 380px; overflow: hidden; }
+  td.file .fn, td.file .dir { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.file .dir { color: var(--dim); font-size: 11px; }
+  tr.empty td { color: var(--dim); text-align: center; padding: 1.2rem; cursor: default; }
   td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .dim { color: var(--dim); }
   td.fmt { white-space: nowrap; font-size: 12px; }
@@ -59,6 +62,16 @@
   .INCONCLUSIVE { color: var(--inc); } .ERROR { color: var(--err); } .pill.wait { color: var(--dim); }
   .flag { display: inline-block; background: var(--hot); color: #000; font-size: 10px; font-weight: 700; padding: 0 .4rem; border-radius: 4px; letter-spacing: .04em; }
   .flag.soft { background: var(--line); color: var(--fg); }
+  .flag.warn { background: var(--border); }
+  .chip { border-radius: 99px; padding: .2rem .7rem; font-size: 12px; color: var(--dim); }
+  .chip b { color: var(--fg); font-weight: 600; margin-left: .2rem; }
+  .chip.FAIL b, .chip.FAKE b { color: var(--fail); } .chip.PASS b { color: var(--pass); } .chip.BORDERLINE b { color: var(--border); }
+  .chip.INCONCLUSIVE b { color: var(--inc); } .chip.ERROR b { color: var(--err); } .chip.LOSSLESS b { color: var(--border); }
+  .chip.on { border-color: var(--hot); color: var(--fg); background: #ff5a1f14; }
+  #search { background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 9px; padding: .3rem .7rem; font: inherit; font-size: 13px; width: 200px; }
+  #search:focus { outline: none; border-color: var(--hot); }
+  #status { display: flex; align-items: center; gap: .8rem; margin-top: 1rem; font-size: 12px; color: var(--dim); min-height: 1.4em; }
+  #overall { flex: 0 0 min(320px, 40%); max-width: none; height: 4px; }
   .prog { height: 2px; background: var(--line); border-radius: 2px; overflow: hidden; max-width: 360px; }
   .prog i { display: block; height: 100%; background: var(--hot); transition: width .2s; }
   tr.detailrow > td { padding: 0 0 1rem; border-bottom: 1px solid var(--line); }
@@ -66,7 +79,48 @@
   #detail .head { display: flex; align-items: baseline; gap: .8rem; flex-wrap: wrap; }
   #detail .big { font-size: 22px; font-weight: 600; }
   #dName { color: var(--dim); font-size: 13px; word-break: break-all; }
-  #dSummary { margin: .5rem 0; }
+  #closeDetail { margin-left: auto; }
+  #dExplain { max-width: 860px; }
+  #dExplain h4 { font-size: 13px; font-weight: 600; margin: 1.1rem 0 .3rem; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); }
+  #dExplain h4 span { text-transform: none; letter-spacing: 0; }
+  #dExplain p { margin: .3rem 0; }
+  .answer { font-size: 17px; margin: .6rem 0 .8rem !important; }
+  .small { font-size: 12px; }
+  .claims { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; margin: .6rem 0 1rem; }
+  .claims > div { border: 1px solid var(--line); border-radius: 10px; padding: .5rem .8rem; }
+  .claims .dim { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+  .scale { position: relative; margin: 2.2rem 0 .3rem; height: 44px; }
+  .zones { display: flex; height: 10px; border-radius: 5px; overflow: hidden; }
+  .z { display: block; height: 100%; opacity: .35; background: currentColor; }
+  .marks { position: relative; height: 30px; }
+  .mk { position: absolute; top: 2px; transform: translateX(-50%); font-size: 10px; color: var(--dim); white-space: nowrap; }
+  .mk i { display: block; width: 1px; height: 6px; background: var(--dim); margin: 0 auto 2px; }
+  .you { position: absolute; top: -26px; transform: translateX(-50%); font-size: 11px; white-space: nowrap; text-align: center; font-weight: 600; }
+  .you b { display: none; }
+  .you i { display: block; width: 2px; height: 22px; background: currentColor; margin: 2px auto 0; position: absolute; left: 50%; top: 16px; }
+  .cap { color: var(--dim); font-size: 12px; margin-bottom: .4rem; }
+  ul.evidence { list-style: none; padding: 0; margin: .3rem 0; display: grid; gap: .35rem; }
+  ul.evidence li { display: grid; grid-template-columns: 1.4rem auto 1fr; gap: .2rem .6rem; align-items: baseline; font-size: 13px; }
+  ul.evidence li span:last-child { color: var(--dim); }
+  ul.evidence .ic { font-weight: 700; text-align: center; }
+  ul.evidence li.ok .ic { color: var(--pass); } ul.evidence li.bad .ic { color: var(--fail); } ul.evidence li.info .ic { color: var(--inc); }
+  #dMeasure { margin-top: 1.2rem; }
+  #dMeasure > summary { margin-bottom: .6rem; }
+  #specBox { margin-top: 1.2rem; }
+  #dTrack { max-width: 860px; }
+  #dTrack h4 { font-size: 13px; font-weight: 600; margin: 1.1rem 0 .3rem; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: .6rem; margin: .4rem 0; }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: .5rem .8rem; display: flex; flex-direction: column; gap: .1rem; }
+  .card .dim { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
+  .card b { font-size: 17px; font-weight: 600; display: flex; align-items: center; gap: .5rem; }
+  .card small { color: var(--dim); font-size: 12px; }
+  .cam { font-size: 12px; border: 1px solid var(--hot); color: var(--hot); border-radius: 6px; padding: 0 .35rem; }
+  .meter { display: inline-block; flex: 1; min-width: 60px; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; vertical-align: middle; }
+  .meter i { display: block; height: 100%; background: var(--hot); }
+  .bal { display: grid; grid-template-columns: 11rem 1fr 3rem; gap: .6rem; align-items: center; margin-top: .25rem; color: var(--fg); }
+  td.key { cursor: pointer; white-space: nowrap; }
+  td.key:hover b { color: var(--hot); text-decoration: underline; }
+  .chip.harm { color: var(--fg); }
   #dNotes { margin: .3rem 0 .8rem; padding-left: 1.1rem; color: var(--dim); font-size: 13px; }
   #dNotes li.fake { color: var(--hot); font-weight: 600; }
   .cols { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 1.4rem; align-items: start; }
@@ -84,7 +138,7 @@
   #flash { position: fixed; bottom: 46px; left: 50%; transform: translateX(-50%); background: var(--panel); border: 1px solid var(--line); padding: .5rem 1rem; border-radius: 10px; font-size: 13px; }
   footer { position: fixed; bottom: 0; left: 0; right: 0; padding: 12px; text-align: center; color: var(--dim); font-size: 12px; background: linear-gradient(transparent, var(--bg) 40%); }
   footer a { color: var(--dim); }
-  @media (max-width: 760px) { .cols { grid-template-columns: 1fr; } td.file { max-width: 160px; } }
+  @media (max-width: 760px) { td.file { max-width: 160px; } .claims { grid-template-columns: 1fr; } ul.evidence li { grid-template-columns: 1.4rem 1fr; } ul.evidence li span:last-child { grid-column: 2; } }
 </style>
 </head>
 <body>
@@ -106,33 +160,37 @@
 
   <div class="opts">
     <label title="Cut-off needed for a PASS. LAME 320 kbps measures ~20.2 kHz, 256 kbps ~19.6 kHz.">Pass at ≥ <input id="cutoff" type="number" step="0.1" min="15" max="24" value="20.0"> kHz</label>
-    <label title="Analyse only the first 90 seconds of each file"><input id="quick" type="checkbox"> Quick (first 90 s)</label>
+    <label title="Analyse 3 × 30 s spread over each track instead of the whole file: much faster for big folders"><input id="quick" type="checkbox"> Quick (3 × 30 s per file)</label>
+    <label title="Tempo, key (Camelot), energy, mood, loudness, true peak and stereo check. Untick for a faster quality-only check of big folders."><input id="trackInfo" type="checkbox" checked> Track info (BPM, key, loudness)</label>
   </div>
 
   <div id="toolbar" hidden>
     <div id="counts"></div>
     <div class="right">
+      <input id="search" type="search" placeholder="Filter by name or folder…" aria-label="Filter by name or folder">
       <button id="stop" hidden>Stop</button>
       <button id="reanalyse" title="Analyse all files again, e.g. after changing the pass cut-off">Re-analyse</button>
-      <button id="export">Export CSV</button>
+      <button id="copy" title="Copy the paths of the files shown, e.g. to find the ones to replace">Copy paths</button>
+      <button id="export" title="Export the files shown as CSV">Export CSV</button>
       <button id="clear">Clear</button>
     </div>
   </div>
+  <div id="status"><div id="overall" class="prog" hidden><i></i></div><span id="overallText"></span></div>
   <table id="results" hidden><thead></thead><tbody></tbody></table>
 
   <div id="detailHome"><section id="detail" hidden>
-    <div class="head"><span id="dVerdict" class="big"></span><span id="dLabel"></span></div>
+    <div class="head"><span id="dVerdict" class="big"></span><span id="dLabel"></span>
+      <button id="closeDetail" title="Close (Esc) · ↑/↓ for the previous/next file">Close</button></div>
     <div id="dName"></div>
-    <p id="dSummary"></p>
+    <div id="dExplain"></div>
+    <div id="dTrack"></div>
     <ul id="dNotes"></ul>
-    <div class="cols">
-      <dl id="dInfo"></dl>
-      <div>
-        <canvas id="spec"></canvas>
-        <div id="readout"></div>
-        <div id="noview" hidden>Spectrogram no longer in memory. <button id="noviewBtn">Analyse again</button></div>
-      </div>
+    <div id="specBox">
+      <canvas id="spec"></canvas>
+      <div id="readout"></div>
+      <div id="noview" hidden>Spectrogram no longer in memory. <button id="noviewBtn">Analyse again</button></div>
     </div>
+    <details id="dMeasure"><summary>All measurements</summary><dl id="dInfo"></dl></details>
   </section></div>
 
   <details id="history">
@@ -147,14 +205,26 @@
       That cliff stays in the audio forever: a 128 kbps MP3 saved as “320 kbps” or as FLAC still has nothing above ~16.8 kHz.
       The checker decodes the file at its native sample rate, averages FFT spectra over time slices of the whole track,
       finds the steepest cliff and checks what lies above it: digital silence, a flat noise floor, or static noise
-      (dither) that doesn't follow the music means an encoder cut. The slices vote, and the cut-off is mapped to a bitrate class.</p>
+      (dither) that doesn't follow the music means an encoder cut. The slices vote, and the cut-off is mapped to a bitrate class.
+      Files over 20 minutes (and every file in Quick mode) are sampled at points spread over the track.</p>
+    <h3>Lossless files get extra checks</h3>
+    <p>FLAC, WAV, AIFF and ALAC are tested for a lossy source (fake lossless), for a cut-off right where 320 kbps encoders
+      cut (“lossy source?”), for upsampling (a 44.1/48 kHz master in a 96 kHz file) and for padded bit depth
+      (a 16-bit master in a 24-bit file).</p>
     <table>
       <tr><td><span class="pill PASS">PASS</span></td><td>Lossless or full-band, or a cut-off at ≥ 20 kHz (320 kbps class)</td></tr>
       <tr><td><span class="pill BORDERLINE">BORDERLINE</span></td><td>Cut-off at 19–20 kHz: 224–256 kbps / LAME V0 class. Close, but below 320</td></tr>
       <tr><td><span class="pill FAIL">FAIL</span></td><td>Encoder cut-off below 19 kHz (≤ 192 kbps class), or a sample rate below 40 kHz</td></tr>
       <tr><td><span class="pill INCONCLUSIVE">INCONCLUSIVE</span></td><td>The highs fade out with no encoder signature (dark or old master?), or they were too quiet to judge</td></tr>
       <tr><td><span class="flag">FAKE</span></td><td>The file is lossless or claims ≥ 300 kbps, but the audio came from a lower-quality lossy source</td></tr>
+      <tr><td><span class="flag warn">LOSSY SOURCE?</span></td><td>Lossless file whose highs stop exactly at the 320 kbps cut-off: probably made from a 320 kbps file</td></tr>
+      <tr><td><span class="flag soft">UPSAMPLED</span> <span class="flag soft">PADDED</span></td><td>Real lossless, but the extra sample rate or bit depth holds nothing</td></tr>
     </table>
+    <h3>Track info and mix report</h3>
+    <p>With “Track info” on, the checker also estimates the tempo (onset autocorrelation), the key with its Camelot code
+      (chroma matched to key profiles; click a key in the list to see the tracks that mix with it), energy (1–10) and a rough mood,
+      and measures integrated loudness (BS.1770 LUFS), true peak (4× oversampled), dynamics, stereo width, mono compatibility and
+      the frequency balance. Tempo and key are estimates like in any DJ software; untick the option for faster quality-only checks.</p>
     <h3>Measured cut-offs (LAME CBR)</h3>
     <p>128k → 16.8 kHz · 160k → 17.4 · 192k → 18.9 · 224/256k → 19.6 · 320k → 20.2 · lossless 44.1 kHz → ~21.5–22 kHz</p>
     <h3>Limits</h3>

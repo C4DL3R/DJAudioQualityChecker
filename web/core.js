@@ -6,8 +6,9 @@
 // Input: decoded PCM (one Float32Array per channel) at the file's native sample
 // rate, plus metadata from probe.js. Output: the same result fields as the
 // Python Result dataclass (snake_case, so CSV files from both match).
+import { trackFeatures } from "./features.js";
 
-export const VERSION = "1.1.0";
+export const VERSION = "1.2.0";
 
 // ---- analysis parameters (same names/values as the Python constants) ----
 export const FFT_SIZE = 8192;
@@ -48,6 +49,15 @@ export const MP3_EQUIVALENCE = [
   [160, 17200], [192, 18500], [256, 19300], [320, 20000],
 ];
 
+export const LOSSLESS_CHECK_LABELS = {
+  "genuine": "genuine lossless",
+  "lossy-source": "FAKE lossless (lossy source)",
+  "likely-lossy-source": "probably not lossless (320-class lossy source?)",
+  "upsampled": "upsampled (not true hi-res)",
+  "padded-bit-depth": "padded bit depth",
+  "unclear": "can't tell (limited bandwidth)",
+};
+
 export const QUALITY_LABELS = {
   "lossless": "Genuine lossless / full bandwidth",
   "lossless-upsampled": "Lossless, upsampled (not true hi-res)",
@@ -66,6 +76,10 @@ export const CSV_FIELDS = ["path", "verdict", "classification", "quality_label",
   "summary", "notes", "codec", "container", "sample_rate", "channels",
   "bits_per_sample", "declared_bitrate_kbps", "duration_s", "analysed_s",
   "slice_cutoffs_hz", "cliff_drop_db", "floor_depth_db", "high_freq_energy", "detection",
+  "slices_agreeing", "slices_total", "pre_cliff_db", "corr_above", "lossless_check", "effective_bits",
+  "bpm", "bpm_confidence", "key", "camelot", "key_confidence", "energy", "mood",
+  "loudness_lufs", "true_peak_dbtp", "plr_db", "stereo_width_pct", "phase_correlation",
+  "out_of_phase_pct", "bass_pct", "mid_pct", "treble_pct",
   "error", "checked_at"];
 
 // ---- small numeric helpers matching numpy / Python semantics ------------
@@ -106,7 +120,7 @@ export function fmtPy(x, d) {
 const fmt1 = (x) => fmtPy(x, 1);
 
 // ---- FFT (radix-2, in place) ---------------------------------------------
-function makeFFT(n) {
+export function makeFFT(n) {
   const levels = Math.log2(n) | 0;
   const rev = new Uint32Array(n);
   for (let i = 0; i < n; i++) {
@@ -114,8 +128,15 @@ function makeFFT(n) {
     for (let b = 0, x = i; b < levels; b++, x >>= 1) r = (r << 1) | (x & 1);
     rev[i] = r;
   }
-  const cos = new Float64Array(n / 2), sin = new Float64Array(n / 2);
-  for (let i = 0; i < n / 2; i++) { cos[i] = Math.cos(2 * Math.PI * i / n); sin[i] = Math.sin(2 * Math.PI * i / n); }
+  // twiddles per stage, stored contiguously: the stage with half-size h uses tc/ts[h + j], j < h
+  const tc = new Float64Array(n), ts = new Float64Array(n);
+  for (let h = 1; h < n; h <<= 1) {
+    for (let j = 0; j < h; j++) {
+      const k = j * (n / (2 * h));
+      tc[h + j] = Math.cos(2 * Math.PI * k / n);
+      ts[h + j] = Math.sin(2 * Math.PI * k / n);
+    }
+  }
   return function fft(re, im) {
     for (let i = 0; i < n; i++) {
       const j = rev[i];
@@ -124,13 +145,18 @@ function makeFFT(n) {
         t = im[i]; im[i] = im[j]; im[j] = t;
       }
     }
-    for (let size = 2; size <= n; size <<= 1) {
-      const half = size >> 1, step = n / size;
+    for (let a = 0; a < n; a += 2) {                  // first stage: twiddle 1
+      const b = a + 1, tr = re[b], ti = im[b];
+      re[b] = re[a] - tr; im[b] = im[a] - ti;
+      re[a] += tr; im[a] += ti;
+    }
+    for (let size = 4; size <= n; size <<= 1) {
+      const half = size >> 1;
       for (let i = 0; i < n; i += size) {
-        for (let j = 0, k = 0; j < half; j++, k += step) {
-          const a = i + j, b = a + half;
-          const tr = re[b] * cos[k] + im[b] * sin[k];
-          const ti = -re[b] * sin[k] + im[b] * cos[k];
+        for (let j = 0; j < half; j++) {
+          const a = i + j, b = a + half, c = tc[half + j], s = ts[half + j];
+          const tr = re[b] * c + im[b] * s;
+          const ti = -re[b] * s + im[b] * c;
           re[b] = re[a] - tr; im[b] = im[a] - ti;
           re[a] += tr; im[a] += ti;
         }
@@ -439,7 +465,9 @@ export function classify(evidence, nyq, minCutoff) {
   const medDepth = withFloor.length ? median(withFloor.map((e) => e.floor_depth_db)) : 0.0;
   const medCeiling = median(evidence.map((e) => e.ceiling_hz));
   const out = { signature, slice_cutoffs: evidence.map((e) => (e.encoder_cut ? e.edge_hz : e.ceiling_hz)),
-    drop: medDrop, depth: medDepth };
+    drop: medDrop, depth: medDepth, agree: agreeing.length, n,
+    pre: median(evidence.map((e) => e.pre_level_db)),
+    corr_above: nanMedian(evidence.map((e) => e.corr_above)) };
 
   if (signature) {
     const sig = evidence.filter((e) => e.encoder_cut);
@@ -453,6 +481,8 @@ export function classify(evidence, nyq, minCutoff) {
       + 0.1 * Math.min(1.0, Math.max(0.0, sigDepth - 35) / 40);
     out.drop = sigDrop; out.depth = sigDepth;
     const pre = median(sig.map((e) => e.pre_level_db));
+    out.pre = pre;
+    out.corr_above = nanMedian(sig.map((e) => e.corr_above));
     if (cutoff < minCutoff && pre < QUIET_PRECLIFF_DB) {
       return Object.assign(out, { signature: false, classification: "limited-bandwidth", cutoff,
         bitrate: "Unknown (highs too quiet to judge)", confidence: 0.5,
@@ -502,7 +532,13 @@ export function newResult(path, meta = {}) {
     bits_per_sample: meta.bitsPerSample || null,
     declared_bitrate_kbps: meta.declaredBitrateKbps ? pyRound(meta.declaredBitrateKbps, 1) : null,
     duration_s: meta.duration || 0.0, analysed_s: 0.0, slice_cutoffs_hz: [], cliff_drop_db: null,
-    floor_depth_db: null, high_freq_energy: "", detection: "", error: "",
+    floor_depth_db: null, high_freq_energy: "", detection: "",
+    slices_agreeing: 0, slices_total: 0, pre_cliff_db: null, corr_above: null,
+    lossless_check: "", effective_bits: null,
+    bpm: null, bpm_confidence: null, key: "", camelot: "", key_confidence: null, energy: null, mood: "",
+    loudness_lufs: null, true_peak_dbtp: null, plr_db: null, stereo_width_pct: null, phase_correlation: null,
+    out_of_phase_pct: null, bass_pct: null, mid_pct: null, treble_pct: null,
+    error: "",
     checked_at: new Date().toISOString().slice(0, 19),
   };
 }
@@ -510,7 +546,7 @@ export function newResult(path, meta = {}) {
 /**
  * Analyse decoded PCM.
  * meta: {codec, container, sampleRate, channels, bitsPerSample, declaredBitrateKbps, duration}
- * opts: {minCutoff, maxSeconds, keepSpectrogram, progress}
+ * opts: {minCutoff, maxSeconds, keepSpectrogram, progress, features (default true)}
  * Returns {result, spectrogram, meanSpectrum}
  */
 export function analysePCM(path, channels, meta, opts = {}) {
@@ -525,8 +561,11 @@ export function analysePCM(path, channels, meta, opts = {}) {
       const n = Math.min(chs[0].length, Math.floor(opts.maxSeconds * res.sample_rate));
       chs = chs.map((c) => c.subarray(0, n));
     }
+    let orBits = 0;
+    for (const c of chs) for (let i = 0; i < c.length; i++) orBits |= Math.round(c[i] * 8388608);
     const sd = computeSpectra(chs, res.sample_rate, { keepSpectrogram: !!opts.keepSpectrogram, progress: opts.progress });
     res.analysed_s = pyRound(sd.analysedSeconds, 1);
+    if (opts.features !== false) Object.assign(res, trackFeatures(chs, res.sample_rate));
     spectrogram = sd.spectrogram;
     meanSpectrum = meanOfBlocks(sd);
     const slices = groupBlocks(sd);
@@ -549,12 +588,16 @@ export function analysePCM(path, channels, meta, opts = {}) {
     res.cliff_drop_db = pyRound(c.drop, 1);
     res.floor_depth_db = pyRound(c.depth, 1);
     res.detection = c.reason;
+    res.slices_agreeing = c.agree; res.slices_total = c.n;
+    res.pre_cliff_db = pyRound(c.pre, 1);
+    res.corr_above = Number.isNaN(c.corr_above) ? null : pyRound(c.corr_above, 2);
     const d = c.depth;
     res.high_freq_energy = c.signature
       ? (d >= 75 ? "none" : d >= 55 ? "weak" : d >= 35 ? "moderate" : "strong") : "n/a";
     res.equivalent_mp3_kbps = ["lossless", "lossless-upsampled"].includes(res.classification)
       ? 320 : equivalentMp3Bitrate(res.cutoff_hz);
     if (res.classification === "limited-bandwidth") res.equivalent_mp3_kbps = null;
+    res.effective_bits = effectiveBits(orBits, res);
     decideVerdict(res, minCutoff);
   } catch (e) {
     res.verdict = ERROR;
@@ -576,6 +619,39 @@ function meanOfBlocks(sd) {
   if (!tot) return null;
   for (let i = 0; i < nb; i++) m[i] /= tot;
   return m;
+}
+
+/** Bits per sample really in use (lossless integer audio up to 24 bits). */
+export function effectiveBits(orBits, res) {
+  const bits = res.bits_per_sample;
+  if (!isLosslessCodec(res.codec) || res.codec.startsWith("pcm_f") || !bits || bits > 24
+    || res.channels > 2 || orBits === 0) return null;
+  const tz = 31 - Math.clz32(orBits & -orBits);
+  return Math.max(1, Math.min(bits, 24 - tz));
+}
+
+/** Extra verdict for lossless containers: is the lossless file itself genuine? */
+function losslessCheck(res) {
+  if (!isLosslessCodec(res.codec) || res.verdict === ERROR || res.classification === "silent") return;
+  const cls = res.classification, cut = res.cutoff_hz || 0;
+  const khz = `${fmt1(cut / 1000)} kHz`;
+  const bits = res.bits_per_sample, eff = res.effective_bits;
+  const padded = !!(eff && bits && bits >= 20 && eff < bits);
+  if (res.is_fake) res.lossless_check = "lossy-source";
+  else if (cls === "high-320" && res.encoder_signature) {
+    res.lossless_check = "likely-lossy-source";
+    res.notes.push(`PROBABLY NOT LOSSLESS: sharp cut-off at ${khz} with nothing above it, like a `
+      + "320 kbps MP3/AAC. Genuine 44.1/48 kHz lossless usually reaches 21-22 kHz "
+      + "(a steep mastering filter looks the same)");
+  } else if (cls === "lossless-upsampled" || (res.sample_rate > 48000 && cut < 24500 && cls === "lossless")) {
+    res.lossless_check = "upsampled";
+  } else if (cls === "limited-bandwidth" || cls === "low-sample-rate") res.lossless_check = "unclear";
+  else if (padded) res.lossless_check = "padded-bit-depth";
+  else res.lossless_check = "genuine";
+  if (padded) {
+    res.notes.push(`PADDED BIT DEPTH: ${bits}-bit file only uses ${eff} bits `
+      + `(the lowest ${bits - eff} bits of every sample are zero)`);
+  }
 }
 
 export function decideVerdict(res, minCutoff) {
@@ -657,6 +733,7 @@ export function decideVerdict(res, minCutoff) {
     res.confidence = pyRound(res.confidence * 0.8, 2);
     res.notes.push("Very short audio: lower confidence");
   }
+  losslessCheck(res);
 }
 
 // ---- CSV -----------------------------------------------------------------

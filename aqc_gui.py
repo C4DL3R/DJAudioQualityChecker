@@ -21,7 +21,8 @@ VERDICT_COLORS = {
 COLUMNS = [
     ("file", "File", 260), ("verdict", "Verdict", 95), ("quality", "Quality", 230),
     ("bitrate", "Estimated source", 210), ("cutoff", "Cut-off", 70), ("mp3", "≈ MP3", 60),
-    ("conf", "Confidence", 75), ("format", "Format", 150), ("flag", "Flag", 110),
+    ("conf", "Confidence", 75), ("bpm", "BPM", 55), ("key", "Key", 75), ("lufs", "LUFS", 55),
+    ("format", "Format", 150), ("flag", "Flag", 110),
 ]
 
 
@@ -154,7 +155,7 @@ class App:
             p = str(f)
             if p in known:
                 continue
-            iid = self.tree.insert("", "end", values=(Path(p).name, "queued", "", "", "", "", "", "", ""),
+            iid = self.tree.insert("", "end", values=(Path(p).name, "queued") + ("",) * (len(COLUMNS) - 2),
                                    tags=("queued",))
             self.items[iid] = {"path": p, "result": None, "sd": None}
             known.add(p)
@@ -288,15 +289,22 @@ class App:
     def _row(self, iid, res, verdict_text=None):
         name = Path(self.items[iid]["path"]).name
         if res is None:
-            return (name, verdict_text or "", "", "", "", "", "", "", "")
+            return (name, verdict_text or "") + ("",) * (len(COLUMNS) - 2)
         fmt = f"{res.codec} {res.sample_rate / 1000:g}kHz"
         if res.declared_bitrate_kbps:
             fmt += f" {res.declared_bitrate_kbps:.0f}k"
-        flag = "FAKE" if res.is_fake else ("Upsampled" if res.classification == "lossless-upsampled" else "")
+        flag = {"lossy-source": "FAKE LOSSLESS", "likely-lossy-source": "LOSSY SOURCE?",
+                "upsampled": "UPSAMPLED", "padded-bit-depth": "PADDED BITS",
+                "genuine": "genuine lossless"}.get(res.lossless_check, "")
+        if res.is_fake and not flag:
+            flag = "FAKE"
         return (name, res.verdict, res.quality_label, res.estimated_bitrate,
                 f"{res.cutoff_hz / 1000:.1f} kHz" if res.cutoff_hz else "",
                 f"{res.equivalent_mp3_kbps}k" if res.equivalent_mp3_kbps else "",
-                f"{res.confidence * 100:.0f}%" if res.verdict != aqc.ERROR else "", fmt, flag)
+                f"{res.confidence * 100:.0f}%" if res.verdict != aqc.ERROR else "",
+                aqc.fmt_bpm(res.bpm),
+                f"{res.camelot} {res.key.replace(' minor', 'm').replace(' major', '')}" if res.key else "",
+                f"{res.loudness_lufs}" if res.loudness_lufs is not None else "", fmt, flag)
 
     def _summary_text(self, n_done):
         rs = [v["result"] for v in self.items.values() if v["result"]]
@@ -335,6 +343,8 @@ class App:
                 ("Estimated source", res.estimated_bitrate),
                 ("≈ MP3 equivalent", f"{res.equivalent_mp3_kbps} kbps" if res.equivalent_mp3_kbps else "-"),
                 ("Confidence", f"{res.confidence * 100:.0f}%"),
+                ("Lossless check", aqc.LOSSLESS_CHECK_LABELS.get(res.lossless_check, "n/a (lossy format)")
+                 + (f", {res.effective_bits} of {res.bits_per_sample} bits used" if res.effective_bits else "")),
                 ("Encoder signature", "yes – " + res.detection if res.encoder_signature else
                  f"no ({res.detection})" if res.detection else "no"),
                 ("High-freq. energy", res.high_freq_energy),
@@ -347,6 +357,28 @@ class App:
             ]
             for k, v in info:
                 parts += [(f"{k}: ", "b"), (f"{v}\n", "")]
+            track = [
+                ("Tempo", f"{aqc.fmt_bpm(res.bpm)} BPM (beat clarity {res.bpm_confidence * 100:.0f}%)"
+                 if res.bpm is not None else "no steady beat found" if res.bpm_confidence is not None else None),
+                ("Key", f"{res.key} ({res.camelot}), mixes with {', '.join(aqc.compatible_keys(res.camelot)[1:])}"
+                 if res.key else "no clear key" if res.key_confidence is not None else None),
+                ("Energy / mood", f"{res.energy}/10, {res.mood} (rough estimate)" if res.energy is not None else None),
+                ("Loudness", f"{res.loudness_lufs} LUFS integrated" if res.loudness_lufs is not None else None),
+                ("True peak", f"{res.true_peak_dbtp} dBTP" + ("  ⚠ above -1 dBTP" if res.true_peak_dbtp > -1 else "")
+                 if res.true_peak_dbtp is not None else None),
+                ("Dynamics (PLR)", f"{res.plr_db} dB" if res.plr_db is not None else None),
+                ("Stereo", f"width {res.stereo_width_pct} %, L/R correlation {res.phase_correlation}, "
+                           f"out of phase {res.out_of_phase_pct} % of the time"
+                           + ("  ⚠ not mono-safe" if res.phase_correlation < 0 or res.out_of_phase_pct > 10 else "")
+                 if res.phase_correlation is not None else None),
+                ("Balance", f"bass {res.bass_pct} % · mids {res.mid_pct} % · highs {res.treble_pct} %"
+                 if res.bass_pct is not None else None),
+            ]
+            track = [(k, v) for k, v in track if v is not None]
+            if track:
+                parts.append(("\nTrack info & mix report\n", "b"))
+                for k, v in track:
+                    parts += [(f"{k}: ", "b"), (f"{v}\n", "warn" if "⚠" in v else "")]
         parts.append((f"\n{res.path}", ""))
         self._set_details_text(parts)
         if self.fig is not None:

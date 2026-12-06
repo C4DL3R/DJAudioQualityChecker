@@ -48,7 +48,9 @@ from typing import Callable, Iterable, Optional
 
 import numpy as np
 
-__version__ = "1.1.0"
+from track_features import TrackFeatures
+
+__version__ = "1.2.0"
 
 AUDIO_EXTENSIONS = {
     ".mp3", ".mp2", ".flac", ".wav", ".wave", ".aif", ".aiff", ".aifc", ".m4a",
@@ -176,6 +178,7 @@ class SpectralData:
     frame_bands: np.ndarray           # (frames, bands) per-frame band levels, dB
     frame_ref: np.ndarray             # (frames,) per-frame reference (2-8 kHz) level, dB
     frame_block: np.ndarray           # (frames,) block index of each frame
+    or_bits: int = 0                  # OR of all samples as 24-bit integers (bit-depth check)
     spectrogram: Optional[np.ndarray] = None   # (blocks, bins) for plotting
 
 
@@ -226,7 +229,8 @@ def compute_spectra(path: str, sample_rate: int, channels: int,
                     progress: Optional[Callable[[float], None]] = None,
                     duration: float = 0.0,
                     cancel: Optional[Callable[[], bool]] = None,
-                    keep_spectrogram: bool = False) -> SpectralData:
+                    keep_spectrogram: bool = False,
+                    features: Optional[TrackFeatures] = None) -> SpectralData:
     """Decode with ffmpeg; accumulate mean-dB spectra per block plus per-frame band levels."""
     ch = 2 if channels >= 2 else 1
     cmd = [_require_tool("ffmpeg"), "-v", "error", "-nostdin", "-i", path,
@@ -255,6 +259,7 @@ def compute_spectra(path: str, sample_rate: int, channels: int,
     col_sum: dict = {}
     col_n: dict = {}
     total = 0
+    or_bits = 0
     cancelled = False
     try:
         while True:
@@ -267,6 +272,9 @@ def compute_spectra(path: str, sample_rate: int, channels: int,
             usable = len(raw) - (len(raw) % (4 * ch))
             data = np.frombuffer(raw[:usable], dtype=np.float32).reshape(-1, ch)
             total += len(data)
+            or_bits |= int(np.bitwise_or.reduce(np.rint(data.ravel() * 8388608.0).astype(np.int64)))
+            if features is not None:
+                features.feed(data)
             buf = np.concatenate([leftover, data]) if len(leftover) else data
             n_frames = (len(buf) - FFT_SIZE) // HOP + 1
             if n_frames > 0:
@@ -330,7 +338,8 @@ def compute_spectra(path: str, sample_rate: int, channels: int,
         analysed_seconds=total / sample_rate, band_centres=b_centres,
         frame_bands=np.concatenate(fb_list) if fb_list else np.zeros((0, nb), np.float32),
         frame_ref=np.concatenate(fr_list) if fr_list else np.zeros(0, np.float32),
-        frame_block=np.concatenate(fk_list) if fk_list else np.zeros(0, np.int32))
+        frame_block=np.concatenate(fk_list) if fk_list else np.zeros(0, np.int32),
+        or_bits=or_bits)
 
 
 @dataclass
@@ -473,6 +482,30 @@ class Result:
     floor_depth_db: Optional[float] = None
     high_freq_energy: str = ""
     detection: str = ""                  # why an encoder cut-off was (not) recognised
+    slices_agreeing: int = 0             # time slices whose encoder cut-off agrees
+    slices_total: int = 0
+    pre_cliff_db: Optional[float] = None # level just below the cliff vs the 2-8 kHz reference
+    corr_above: Optional[float] = None   # how much the band above the cliff follows the music (0..1)
+    lossless_check: str = ""             # lossless files only: genuine / lossy-source / likely-lossy-source /
+                                         #   upsampled / padded-bit-depth / unclear
+    effective_bits: Optional[int] = None # bits actually used per sample (lossless integer PCM only)
+    # track info and mix report (track_features.py)
+    bpm: Optional[float] = None          # tempo in beats per minute
+    bpm_confidence: Optional[float] = None   # 0..1, how clear the beat is
+    key: str = ""                        # e.g. "A minor"
+    camelot: str = ""                    # Camelot wheel code, e.g. "8A"
+    key_confidence: Optional[float] = None   # 0..1, fit to the key profile
+    energy: Optional[int] = None         # 1 (calm) .. 10 (intense), a rough estimate
+    mood: str = ""                       # Happy / Aggressive / Relaxed / Sad, a rough estimate
+    loudness_lufs: Optional[float] = None    # integrated loudness, BS.1770 gated
+    true_peak_dbtp: Optional[float] = None   # 4x oversampled peak
+    plr_db: Optional[float] = None       # peak-to-loudness ratio (dynamics)
+    stereo_width_pct: Optional[float] = None # side energy share of the 400 ms blocks above -50 dBFS
+    phase_correlation: Optional[float] = None    # L/R correlation (1 = mono, 0 = wide, < 0 = out of phase)
+    out_of_phase_pct: Optional[float] = None     # share of those blocks with negative L/R correlation
+    bass_pct: Optional[float] = None     # energy share 20-250 Hz
+    mid_pct: Optional[float] = None      # 250-4000 Hz
+    treble_pct: Optional[float] = None   # above 4 kHz
     error: str = ""
     checked_at: str = ""
 
@@ -482,6 +515,15 @@ class Result:
         d["slice_cutoffs_hz"] = " ".join(str(int(x)) for x in self.slice_cutoffs_hz)
         return d
 
+
+LOSSLESS_CHECK_LABELS = {
+    "genuine": "genuine lossless",
+    "lossy-source": "FAKE lossless (lossy source)",
+    "likely-lossy-source": "probably not lossless (320-class lossy source?)",
+    "upsampled": "upsampled (not true hi-res)",
+    "padded-bit-depth": "padded bit depth",
+    "unclear": "can't tell (limited bandwidth)",
+}
 
 QUALITY_LABELS = {
     "lossless": "Genuine lossless / full bandwidth",
@@ -495,6 +537,11 @@ QUALITY_LABELS = {
     "low-sample-rate": "Sample rate too low",
     "silent": "Silent / too quiet to analyse",
 }
+
+
+def _nanmed(xs) -> float:
+    v = [x for x in xs if x is not None and not np.isnan(x)]
+    return float(np.median(v)) if v else float("nan")
 
 
 def classify(evidence: list, nyq: float, min_cutoff: float) -> dict:
@@ -513,7 +560,9 @@ def classify(evidence: list, nyq: float, min_cutoff: float) -> dict:
 
     out = {"signature": signature, "slice_cutoffs": [e.edge_hz if e.encoder_cut else e.ceiling_hz
                                                     for e in evidence],
-           "drop": med_drop, "depth": med_depth}
+           "drop": med_drop, "depth": med_depth, "agree": len(agreeing), "n": n,
+           "pre": med([e.pre_level_db for e in evidence]),
+           "corr_above": _nanmed([e.corr_above for e in evidence])}
 
     if signature:
         reasons = [e.reason for e in evidence if e.encoder_cut]
@@ -524,6 +573,8 @@ def classify(evidence: list, nyq: float, min_cutoff: float) -> dict:
         conf = 0.55 + 0.2 * agree_frac + 0.1 * min(1.0, sig_drop / 40) + 0.1 * min(1.0, max(0.0, sig_depth - 35) / 40)
         out["drop"], out["depth"] = sig_drop, sig_depth
         pre = med([e.pre_level_db for e in evidence if e.encoder_cut])
+        out["pre"] = pre
+        out["corr_above"] = _nanmed([e.corr_above for e in evidence if e.encoder_cut])
         if cutoff < min_cutoff and pre < QUIET_PRECLIFF_DB:
             out.update(signature=False, classification="limited-bandwidth", cutoff=cutoff,
                        bitrate="Unknown (highs too quiet to judge)", confidence=0.5,
@@ -566,7 +617,7 @@ def classify(evidence: list, nyq: float, min_cutoff: float) -> dict:
 def analyse_file(path: str, min_cutoff: float = DEFAULT_MIN_CUTOFF_HZ,
                  max_seconds: Optional[float] = None, keep_spectrogram: bool = False,
                  progress: Optional[Callable[[float], None]] = None,
-                 cancel: Optional[Callable[[], bool]] = None):
+                 cancel: Optional[Callable[[], bool]] = None, track_info: bool = True):
     """Analyse one file. Returns (Result, SpectralData|None)."""
     res = Result(path=str(path), checked_at=_dt.datetime.now().isoformat(timespec="seconds"))
     sd = None
@@ -580,10 +631,14 @@ def analyse_file(path: str, min_cutoff: float = DEFAULT_MIN_CUTOFF_HZ,
         if not res.sample_rate:
             raise RuntimeError("unknown sample rate")
 
+        features = TrackFeatures(res.sample_rate, 2 if res.channels >= 2 else 1) if track_info else None
         sd = compute_spectra(str(path), res.sample_rate, res.channels, max_seconds,
                              progress=progress, duration=min(res.duration_s, max_seconds or 1e12),
-                             cancel=cancel, keep_spectrogram=keep_spectrogram)
+                             cancel=cancel, keep_spectrogram=keep_spectrogram, features=features)
         res.analysed_s = round(sd.analysed_seconds, 1)
+        if features is not None:
+            for k, v in features.finish().items():
+                setattr(res, k, v)
         slices = _group_blocks(sd)
         nyq = res.sample_rate / 2.0
         if not slices:
@@ -604,6 +659,9 @@ def analyse_file(path: str, min_cutoff: float = DEFAULT_MIN_CUTOFF_HZ,
         res.cliff_drop_db = round(c["drop"], 1)
         res.floor_depth_db = round(c["depth"], 1)
         res.detection = c["reason"]
+        res.slices_agreeing, res.slices_total = c["agree"], c["n"]
+        res.pre_cliff_db = round(c["pre"], 1)
+        res.corr_above = None if np.isnan(c["corr_above"]) else round(c["corr_above"], 2)
         d = c["depth"]
         res.high_freq_energy = ("none" if d >= 75 else "weak" if d >= 55 else
                                 "moderate" if d >= 35 else "strong") if c["signature"] else "n/a"
@@ -612,11 +670,56 @@ def analyse_file(path: str, min_cutoff: float = DEFAULT_MIN_CUTOFF_HZ,
         if res.classification == "limited-bandwidth":
             res.equivalent_mp3_kbps = None      # no encoder evidence => no bitrate claim
 
+        res.effective_bits = effective_bits(sd.or_bits, res)
         _decide_verdict(res, min_cutoff)
     except Exception as exc:  # noqa: BLE001
         res.verdict, res.error = ERROR, str(exc).splitlines()[-1] if str(exc) else repr(exc)
         res.summary = f"Could not analyse: {res.error}"
     return res, sd
+
+
+def _is_lossless_codec(codec: str) -> bool:
+    return codec in LOSSLESS_CODECS or codec.startswith("pcm_")
+
+
+def effective_bits(or_bits: int, res: "Result") -> Optional[int]:
+    """Bits per sample really in use, for lossless integer audio up to 24 bits.
+
+    A 24-bit file whose samples are all multiples of 256 only carries 16 bits."""
+    bits = res.bits_per_sample
+    if (not _is_lossless_codec(res.codec) or res.codec.startswith("pcm_f") or not bits
+            or bits > 24 or res.channels > 2 or or_bits == 0):
+        return None
+    tz = (or_bits & -or_bits).bit_length() - 1
+    return max(1, min(bits, 24 - tz))
+
+
+def _lossless_check(res: "Result") -> None:
+    """Extra verdict for lossless containers: is the lossless file itself genuine?"""
+    if not _is_lossless_codec(res.codec) or res.verdict == ERROR or res.classification == "silent":
+        return
+    cls, cut = res.classification, res.cutoff_hz or 0
+    khz = f"{cut / 1000:.1f} kHz"
+    bits, eff = res.bits_per_sample, res.effective_bits
+    padded = bool(eff and bits and bits >= 20 and eff < bits)
+    if res.is_fake:
+        res.lossless_check = "lossy-source"
+    elif cls == "high-320" and res.encoder_signature:
+        res.lossless_check = "likely-lossy-source"
+        res.notes.append(f"PROBABLY NOT LOSSLESS: sharp cut-off at {khz} with nothing above it, like a "
+                         "320 kbps MP3/AAC. Genuine 44.1/48 kHz lossless usually reaches 21-22 kHz "
+                         "(a steep mastering filter looks the same)")
+    elif cls == "lossless-upsampled" or (res.sample_rate > 48000 and cut < 24500 and cls == "lossless"):
+        res.lossless_check = "upsampled"
+    elif cls in ("limited-bandwidth", "low-sample-rate"):
+        res.lossless_check = "unclear"
+    elif padded:
+        res.lossless_check = "padded-bit-depth"
+    else:
+        res.lossless_check = "genuine"
+    if padded:
+        res.notes.append(f"PADDED BIT DEPTH: {bits}-bit file only uses {eff} bits "
+                         f"(the lowest {bits - eff} bits of every sample are zero)")
 
 
 def _decide_verdict(res: Result, min_cutoff: float) -> None:
@@ -701,6 +804,7 @@ def _decide_verdict(res: Result, min_cutoff: float) -> None:
     if res.analysed_s and res.analysed_s < 10:
         res.confidence = round(res.confidence * 0.8, 2)
         res.notes.append("Very short audio: lower confidence")
+    _lossless_check(res)
 
 
 # ==========================================================================
@@ -801,6 +905,10 @@ CSV_FIELDS = ["path", "verdict", "classification", "quality_label", "estimated_b
               "summary", "notes", "codec", "container", "sample_rate", "channels",
               "bits_per_sample", "declared_bitrate_kbps", "duration_s", "analysed_s",
               "slice_cutoffs_hz", "cliff_drop_db", "floor_depth_db", "high_freq_energy", "detection",
+              "slices_agreeing", "slices_total", "pre_cliff_db", "corr_above", "lossless_check", "effective_bits",
+              "bpm", "bpm_confidence", "key", "camelot", "key_confidence", "energy", "mood",
+              "loudness_lufs", "true_peak_dbtp", "plr_db", "stereo_width_pct", "phase_correlation",
+              "out_of_phase_pct", "bass_pct", "mid_pct", "treble_pct",
               "error", "checked_at"]
 
 
@@ -828,7 +936,11 @@ def _fmt_result(r: Result, color: bool, verbose: bool) -> str:
     cut = f"{r.cutoff_hz / 1000:5.1f} kHz" if r.cutoff_hz else "    -    "
     decl = f"{r.declared_bitrate_kbps:.0f}k" if r.declared_bitrate_kbps else "-"
     lines = [f"{v} {cut}  conf {r.confidence:.2f}  {r.codec}/{r.sample_rate}Hz/{decl}  {name}",
-             f"             {r.quality_label} - {r.estimated_bitrate}"]
+             f"             {r.quality_label} - {r.estimated_bitrate}"
+             + (f"  | lossless check: {LOSSLESS_CHECK_LABELS[r.lossless_check]}" if r.lossless_check else "")]
+    info = track_info_line(r)
+    if info:
+        lines.append(f"             {info}")
     if verbose:
         lines.append(f"             {r.summary}")
         lines.append(f"             slices: {', '.join(f'{c / 1000:.1f}' for c in r.slice_cutoffs_hz)} kHz"
@@ -837,6 +949,36 @@ def _fmt_result(r: Result, color: bool, verbose: bool) -> str:
     for n in r.notes:
         lines.append(f"             ! {n}")
     return "\n".join(lines)
+
+
+def fmt_bpm(bpm: Optional[float]) -> str:
+    """128.02 -> "128", 118.47 -> "118.5"."""
+    if bpm is None:
+        return ""
+    return f"{round(bpm):.0f}" if abs(bpm - round(bpm)) < 0.15 else f"{bpm:.1f}"
+
+
+def compatible_keys(code: str) -> list:
+    """Camelot codes that mix with code: itself, one step either way, the relative major/minor."""
+    if not code or code[-1] not in "AB" or not code[:-1].isdigit():
+        return []
+    n, letter = int(code[:-1]), code[-1]
+    return [code, f"{(n - 2) % 12 + 1}{letter}", f"{n % 12 + 1}{letter}", f"{n}{'B' if letter == 'A' else 'A'}"]
+
+
+def track_info_line(r: Result) -> str:
+    parts = []
+    if r.bpm is not None:
+        parts.append(f"{fmt_bpm(r.bpm)} BPM")
+    if r.key:
+        parts.append(f"{r.key} ({r.camelot})")
+    if r.energy is not None:
+        parts.append(f"energy {r.energy}/10, {r.mood.lower()}")
+    if r.loudness_lufs is not None:
+        parts.append(f"{r.loudness_lufs} LUFS")
+    if r.true_peak_dbtp is not None:
+        parts.append(f"true peak {r.true_peak_dbtp} dBTP")
+    return " | ".join(parts)
 
 
 def _enable_ansi() -> bool:
@@ -870,6 +1012,8 @@ def main(argv=None) -> int:
                     help="files analysed in parallel")
     ap.add_argument("--csv", metavar="FILE", help="export results to CSV")
     ap.add_argument("--json", metavar="FILE", help="export results to JSON")
+    ap.add_argument("--no-track-info", action="store_true",
+                    help="skip tempo, key, energy and loudness (quality check only, faster)")
     ap.add_argument("--plot", metavar="DIR", help="save a spectrogram PNG per file into DIR")
     ap.add_argument("-v", "--verbose", action="store_true", help="show detailed reasoning")
     ap.add_argument("-q", "--quiet", action="store_true", help="only print the final summary")
@@ -922,7 +1066,8 @@ def main(argv=None) -> int:
         os.makedirs(args.plot, exist_ok=True)
 
     def work(f):
-        res, sd = analyse_file(str(f), args.min_cutoff, args.max_seconds, keep_spectrogram=bool(args.plot))
+        res, sd = analyse_file(str(f), args.min_cutoff, args.max_seconds, keep_spectrogram=bool(args.plot),
+                               track_info=not args.no_track_info)
         if args.plot and sd is not None and res.verdict != ERROR:
             try:
                 save_plot(res, sd, os.path.join(args.plot, Path(f).stem + ".png"))

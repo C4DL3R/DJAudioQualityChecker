@@ -1,19 +1,38 @@
 // Audio Quality Checker - page logic. Everything stays in the browser.
-import { DEFAULT_MIN_CUTOFF_HZ, VERSION, fmtPy, toCSV } from "./core.js";
-import { AUDIO_EXTENSIONS, declaredKbps, decodePCM, extOf, probe } from "./probe.js";
+import { DEFAULT_MIN_CUTOFF_HZ, LOSSLESS_CHECK_LABELS, VERSION, fmtPy, toCSV } from "./core.js";
+import { explainHTML } from "./explain.js";
+import { camelotCompatible, camelotOrder, fmtBpm, shortKey, trackHTML } from "./trackinfo.js";
+import { AUDIO_EXTENSIONS, declaredKbps, decodePCM, decodePCMSegments, extOf, planSegments, probe, sampleFile } from "./probe.js";
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const kHz = (hz) => `${fmtPy(hz / 1000, 1)} kHz`;
+
 const HISTORY_KEY = "aqc-history-v1";
 const HISTORY_MAX = 5000;
 const VIEW_CACHE = 150;              // spectrograms kept in memory (most recent)
-const kHz = (hz) => `${fmtPy(hz / 1000, 1)} kHz`;
+const LONG_SECONDS = 20 * 60;        // longer files are sampled instead of decoded whole
+const LONG_SEGMENTS = [8, 60];       // ... 8 x 60 s spread over the track
+const QUICK_SEGMENTS = [3, 30];      // Quick mode: 3 x 30 s
+const MAX_FULL_DECODE_SECONDS = 35 * 60;   // formats that can't be sampled (MP4/M4A, WebM)
 const VERDICT_ORDER = ["FAIL", "BORDERLINE", "INCONCLUSIVE", "ERROR", "PASS"];
+const ISSUE_CHECKS = new Set(["lossy-source", "likely-lossy-source", "upsampled", "padded-bit-depth"]);
+const LOSSLESS_BADGE = {
+  "likely-lossy-source": ["LOSSY SOURCE?", "warn"], "upsampled": ["UPSAMPLED", "soft"], "padded-bit-depth": ["PADDED", "soft"],
+};
 
-const items = [];                    // {id, file, path, state, result, view, progress}
+// parallel jobs: decoding + analysis of several files at once, limited by CPU and memory
+const JOBS = Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 2) / 2),
+  navigator.deviceMemory ? Math.floor(navigator.deviceMemory / 2) : 4));
+
+const items = [];                    // {id, file, path, name, dir, state, result, view, progress}
 let nextId = 1, running = false, stopRequested = false, selected = null;
-let sortKey = null, sortDir = 1;
-let worker = null;
+let sortKey = null, sortDir = 1, filter = "all", search = "", harmonic = null;
+const TRACK_INFO_KEY = "aqc-trackinfo";
+$("#trackInfo").checked = localStorage.getItem(TRACK_INFO_KEY) !== "0";
+$("#trackInfo").addEventListener("change", (e) => localStorage.setItem(TRACK_INFO_KEY, e.target.checked ? "1" : "0"));
+let batch = { start: 0, done: 0 };
+const workers = [];
 
 // ---------------------------------------------------------------- GitHub links
 // https://<user>.github.io/<repo>/ -> https://github.com/<user>/<repo>
@@ -25,36 +44,44 @@ $("#ver").textContent = `v${VERSION}`;
 
 // ------------------------------------------------------------------ adding files
 function addFiles(list) {
-  let added = 0;
+  let added = 0, skipped = 0, dupes = 0;
   const known = new Set(items.map((i) => i.path + "|" + i.file.size));
   for (const { file, path } of list) {
-    if (!AUDIO_EXTENSIONS.has(extOf(file.name))) continue;
+    if (!AUDIO_EXTENSIONS.has(extOf(file.name))) { skipped++; continue; }
     const key = path + "|" + file.size;
-    if (known.has(key)) continue;
+    if (known.has(key)) { dupes++; continue; }
     known.add(key);
-    items.push({ id: nextId++, file, path, state: "queued", result: null, view: null, progress: 0 });
+    const cut = path.lastIndexOf("/");
+    items.push({ id: nextId++, file, path, name: path.slice(cut + 1), dir: cut > 0 ? path.slice(0, cut) : "",
+      state: "queued", result: null, view: null, progress: 0 });
     added++;
   }
+  const parts = [];
+  if (added) parts.push(`${added.toLocaleString()} audio file${added > 1 ? "s" : ""} added`);
+  if (skipped) parts.push(`${skipped.toLocaleString()} other file${skipped > 1 ? "s" : ""} skipped`);
+  if (dupes) parts.push(`${dupes} already in the list`);
+  if (parts.length) flash(parts.join(" · "));
   render();
   if (added) run();
-  else if (list.length) flash("No new audio files in that selection.");
 }
 
 async function entriesToFiles(entries) {
   const out = [];
   const readAll = (reader) => new Promise((res, rej) => {
     const all = [];
-    const next = () => reader.readEntries((batch) => (batch.length ? (all.push(...batch), next()) : res(all)), rej);
+    const next = () => reader.readEntries((b) => (b.length ? (all.push(...b), next()) : res(all)), rej);
     next();
   });
   const walk = async (entry) => {
     if (entry.isFile) {
+      if (!AUDIO_EXTENSIONS.has(extOf(entry.name))) { out.push({ file: { name: entry.name, size: 0 }, path: entry.fullPath }); return; }
       const file = await new Promise((res, rej) => entry.file(res, rej));
       out.push({ file, path: entry.fullPath.replace(/^\//, "") });
     } else if (entry.isDirectory) {
       for (const e of await readAll(entry.createReader())) await walk(e);
     }
   };
+  flash("Reading folder…");
   for (const e of entries) await walk(e);
   return out;
 }
@@ -69,118 +96,146 @@ $("#pickFolder").addEventListener("change", (e) => {
   e.target.value = "";
 });
 for (const t of ["dragenter", "dragover"]) addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); });
-for (const t of ["dragleave", "drop"]) addEventListener(t, (e) => { e.preventDefault(); if (t === "drop" || e.target === document.documentElement) drop.classList.remove("over"); });
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) drop.classList.remove("over"); });
 addEventListener("drop", async (e) => {
+  e.preventDefault();
   drop.classList.remove("over");
-  const its = [...(e.dataTransfer.items || [])];
-  const entries = its.map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  const entries = [...(e.dataTransfer.items || [])].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
   if (entries.length) addFiles(await entriesToFiles(entries));
   else addFiles([...e.dataTransfer.files].map((f) => ({ file: f, path: f.name })));
 });
 
-// ------------------------------------------------------------------ analysis
-function getWorker() {
-  if (!worker) worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
-  return worker;
-}
-
+// ------------------------------------------------------------------ decoding
 function minCutoff() {
   const v = parseFloat(String($("#cutoff").value).replace(",", "."));
   return Number.isFinite(v) && v > 10 && v < 30 ? v * 1000 : DEFAULT_MIN_CUTOFF_HZ;
 }
 
-async function decode(file, info) {
-  const buf = await file.arrayBuffer();
-  const u8 = new Uint8Array(buf);
-  const pinfo = probe(u8);
-  Object.assign(info, pinfo);
-  const notes = [];
-  if (pinfo.pcm) {
-    return { channels: decodePCM(u8, pinfo.pcm), sampleRate: pinfo.sampleRate, fileSize: u8.length, notes };
-  }
+async function decodeWithBrowser(bytes, rate, label) {
   const Ctx = self.OfflineAudioContext || self.webkitOfflineAudioContext;
-  let rate = pinfo.decodeRate;
   let ctx;
-  try {
-    ctx = new Ctx(1, 1, rate || 48000);
-  } catch {
-    ctx = new Ctx(1, 1, 48000);
-    rate = 0;
-  }
-  if (!rate) notes.push(`Native sample rate unknown or unsupported here: the browser resampled to ${ctx.sampleRate} Hz before analysis`);
+  try { ctx = new Ctx(1, 1, rate || 48000); } catch { ctx = new Ctx(1, 1, 48000); rate = 0; }
   let ab;
   try {
-    ab = await ctx.decodeAudioData(buf.slice(0));
+    ab = await ctx.decodeAudioData(bytes);
   } catch {
-    throw new Error(`this browser can't decode ${pinfo.codec !== "unknown" ? pinfo.codec : extOf(file.name)} files (another browser may; the desktop version reads every format)`);
+    throw new Error(`this browser can't decode ${label} files (another browser may; the desktop version reads every format)`);
   }
   const channels = [];
   for (let c = 0; c < ab.numberOfChannels; c++) channels.push(new Float32Array(ab.getChannelData(c)));
-  return { channels, sampleRate: ab.sampleRate, fileSize: u8.length, notes };
+  return { channels, sampleRate: ab.sampleRate, resampled: !rate };
 }
 
-function analyse(item, channels, meta) {
+/** Read, probe and decode one file. Long files (and Quick mode) are sampled. */
+async function decode(file, quick) {
+  const buf = await file.arrayBuffer();
+  const u8 = new Uint8Array(buf);
+  const info = probe(u8);
+  const label = info.codec !== "unknown" ? info.codec : extOf(file.name);
+  const dur = info.durationEst || 0;
+  const notes = [];
+  let segments = quick ? planSegments(dur, ...QUICK_SEGMENTS) : dur > LONG_SECONDS ? planSegments(dur, ...LONG_SEGMENTS) : null;
+  let channels, sampleRate, maxSeconds = null;
+
+  if (info.pcm) {
+    sampleRate = info.sampleRate;
+    channels = segments ? decodePCMSegments(u8, info.pcm, sampleRate, segments) : decodePCM(u8, info.pcm);
+  } else {
+    let bytes = segments ? sampleFile(u8, info, segments) : null;
+    if (segments && !bytes) {                         // MP4/M4A etc. can't be cut: decode whole
+      if (dur > MAX_FULL_DECODE_SECONDS) {
+        throw new Error(`${Math.round(dur / 60)} min ${label} file is too long to decode in the browser - use the desktop version`);
+      }
+      segments = null;
+      if (quick) maxSeconds = 90;
+    }
+    const d = await decodeWithBrowser(bytes ? bytes.buffer : buf.slice(0), info.decodeRate, label);
+    channels = d.channels; sampleRate = d.sampleRate;
+    if (d.resampled) notes.push(`Native sample rate unknown or unsupported here: the browser resampled to ${sampleRate} Hz before analysis`);
+  }
+  if (segments) {
+    const [n, len] = [segments.length, segments[0][1]];
+    notes.push(quick ? `Quick mode: analysed ${n} × ${len} s spread over the track`
+      : `Long file (${Math.round(dur / 60)} min): analysed ${n} × ${len} s spread over the track`);
+  }
+  const decodedSeconds = channels[0].length / sampleRate;
+  const duration = segments || !dur ? (dur || decodedSeconds) : decodedSeconds;
+  return { channels, sampleRate, info, notes, duration, fileSize: u8.length, maxSeconds };
+}
+
+// ------------------------------------------------------------------ analysis
+function analyseIn(worker, item, channels, meta, maxSeconds) {
   return new Promise((resolve) => {
-    const w = getWorker();
     const onMsg = ({ data }) => {
       if (data.id !== item.id) return;
       if (data.progress !== undefined && !data.result && !data.error) {
-        item.progress = 0.3 + 0.7 * data.progress;
+        item.progress = 0.4 + 0.6 * data.progress;
         updateRow(item);
         return;
       }
-      w.removeEventListener("message", onMsg);
+      worker.removeEventListener("message", onMsg);
       resolve(data);
     };
-    w.addEventListener("message", onMsg);
-    w.postMessage({ id: item.id, path: item.path, channels, meta,
-      opts: { minCutoff: minCutoff(), maxSeconds: $("#quick").checked ? 90 : null } },
-    channels.map((c) => c.buffer));
+    worker.addEventListener("message", onMsg);
+    worker.postMessage({ id: item.id, path: item.path, channels, meta,
+      opts: { minCutoff: minCutoff(), maxSeconds, features: $("#trackInfo").checked } },
+      channels.map((c) => c.buffer));
   });
+}
+
+async function processItem(item, worker) {
+  item.state = "working"; item.progress = 0.05;
+  updateRow(item);
+  let result, view = null;
+  try {
+    const dec = await decode(item.file, $("#quick").checked);
+    item.progress = 0.4; updateRow(item);
+    const info = dec.info;
+    const meta = {
+      codec: info.codec, container: info.container, sampleRate: dec.sampleRate,
+      channels: info.channels || dec.channels.length, bitsPerSample: info.bitsPerSample,
+      declaredBitrateKbps: declaredKbps(info, dec.fileSize, dec.duration), duration: dec.duration,
+    };
+    const out = await analyseIn(worker, item, dec.channels, meta, dec.maxSeconds);
+    if (out.error) throw new Error(out.error);
+    result = out.result; view = out.view;
+    result.notes.push(...dec.notes);
+  } catch (e) {
+    result = errorResult(item, e);
+  }
+  item.result = result; item.view = view; item.state = "done";
+  trimViews();
+  addHistory(result);
+  batch.done++;
+  updateRow(item);
+  if (selected === item.id) select(item.id);
+  scheduleStatus();
 }
 
 async function run() {
   if (running) return;
   running = true; stopRequested = false;
+  batch = { start: performance.now(), done: 0 };
   $("#stop").hidden = false;
-  try {
+  scheduleStatus();
+  const lane = async (k) => {
+    if (!workers[k]) workers[k] = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
     for (;;) {
+      if (stopRequested) return;
       const item = items.find((i) => i.state === "queued");
-      if (!item || stopRequested) break;
-      item.state = "working"; item.progress = 0.05;
-      updateRow(item);
-      status();
-      let result, view = null;
-      try {
-        const info = {};
-        const dec = await decode(item.file, info);
-        item.progress = 0.3; updateRow(item);
-        const duration = dec.channels[0].length / dec.sampleRate;
-        const meta = {
-          codec: info.codec, container: info.container, sampleRate: dec.sampleRate,
-          channels: info.channels || dec.channels.length, bitsPerSample: info.bitsPerSample,
-          declaredBitrateKbps: declaredKbps(info, dec.fileSize, duration), duration,
-        };
-        const out = await analyse(item, dec.channels, meta);
-        if (out.error) throw new Error(out.error);
-        result = out.result; view = out.view;
-        result.notes.push(...dec.notes);
-      } catch (e) {
-        result = errorResult(item, e);
-      }
-      item.result = result; item.view = view; item.state = "done";
-      trimViews();
-      addHistory(result);
-      updateRow(item);
-      if (selected === item.id) select(item.id);
-      status();
+      if (!item) return;
+      item.state = "working";
+      await processItem(item, workers[k]);
     }
+  };
+  try {
+    await Promise.all(Array.from({ length: JOBS }, (_, k) => lane(k)));
   } finally {
     running = false;
     $("#stop").hidden = true;
     for (const i of items) if (i.state === "working") i.state = "queued";
-    status();
     render();
+    if (!stopRequested && batch.done > 1) flash(`Done: ${batch.done.toLocaleString()} files checked`);
   }
 }
 
@@ -190,29 +245,40 @@ function errorResult(item, e) {
     summary: `Could not analyse: ${e.message || e}`, notes: [], codec: "", container: "", sample_rate: 0,
     channels: 0, bits_per_sample: null, declared_bitrate_kbps: null, duration_s: 0, analysed_s: 0,
     slice_cutoffs_hz: [], cliff_drop_db: null, floor_depth_db: null, high_freq_energy: "", detection: "",
+    slices_agreeing: 0, slices_total: 0, pre_cliff_db: null, corr_above: null, lossless_check: "",
+    effective_bits: null, bpm: null, bpm_confidence: null, key: "", camelot: "", key_confidence: null,
+    energy: null, mood: "", loudness_lufs: null, true_peak_dbtp: null, plr_db: null, stereo_width_pct: null,
+    phase_correlation: null, out_of_phase_pct: null, bass_pct: null, mid_pct: null, treble_pct: null,
     error: String(e.message || e), checked_at: new Date().toISOString().slice(0, 19) };
 }
 
 function trimViews() {
-  const withView = items.filter((i) => i.view);
+  const withView = items.filter((i) => i.view && i.id !== selected);
   for (let k = 0; k < withView.length - VIEW_CACHE; k++) withView[k].view = null;
 }
 
-$("#stop").addEventListener("click", () => { stopRequested = true; flash("Stopping after the current file…"); });
+$("#stop").addEventListener("click", () => { stopRequested = true; flash("Stopping after the files in progress…"); });
 $("#clear").addEventListener("click", () => {
-  if (running) { stopRequested = true; }
-  items.length = 0; selected = null;
-  render(); showDetail(null); status();
+  stopRequested = true;
+  items.length = 0; selected = null; filter = "all"; harmonic = null;
+  render(); showDetail(null);
 });
 $("#reanalyse").addEventListener("click", () => {
-  for (const i of items) { i.state = "queued"; i.result = null; i.view = null; }
+  for (const i of items) if (i.state === "done") { i.state = "queued"; i.result = null; i.view = null; }
   render(); run();
 });
 $("#export").addEventListener("click", () => {
-  const rs = sortedItems().filter((i) => i.result).map((i) => i.result);
-  if (!rs.length) return flash("Nothing analysed yet.");
-  download(toCSV(rs), "audio_quality_report.csv");
+  const rs = visibleItems().filter((i) => i.result).map((i) => i.result);
+  if (!rs.length) return flash("Nothing analysed in this list yet.");
+  download(toCSV(rs), filter === "all" ? "audio_quality_report.csv" : `audio_quality_${filter.toLowerCase()}.csv`);
 });
+$("#copy").addEventListener("click", async () => {
+  const paths = visibleItems().filter((i) => i.result).map((i) => i.path);
+  if (!paths.length) return flash("Nothing analysed in this list yet.");
+  try { await navigator.clipboard.writeText(paths.join("\n")); flash(`Copied ${paths.length} path${paths.length > 1 ? "s" : ""}`); }
+  catch { flash("The browser blocked clipboard access."); }
+});
+$("#search").addEventListener("input", (e) => { search = e.target.value.trim().toLowerCase(); render(); });
 
 function download(text, name) {
   const a = document.createElement("a");
@@ -222,50 +288,72 @@ function download(text, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-// ------------------------------------------------------------------ table
+// ------------------------------------------------------------------ list
 const COLS = [
-  ["verdict", "Verdict"], ["path", "File"], ["quality_label", "Quality"], ["estimated_bitrate", "Estimated source"],
-  ["cutoff_hz", "Cut-off"], ["equivalent_mp3_kbps", "≈ MP3"], ["confidence", "Conf."], ["format", "Format"],
+  ["verdict", "Verdict"], ["path", "File"], ["quality_label", "Quality"],
+  ["cutoff_hz", "Cut-off"], ["equivalent_mp3_kbps", "≈ MP3"], ["confidence", "Conf."],
+  ["bpm", "BPM"], ["camelot", "Key"], ["loudness_lufs", "LUFS"], ["format", "Format"],
 ];
 
-function sortedItems() {
-  if (!sortKey) return items;
+function matchesFilter(i) {
+  if (search && !i.path.toLowerCase().includes(search)) return false;
+  if (harmonic && !(i.result && camelotCompatible(i.result.camelot, harmonic))) return false;
+  if (filter === "all") return true;
+  const r = i.result;
+  if (!r) return false;
+  if (filter === "FAKE") return r.is_fake;
+  if (filter === "LOSSLESS") return ISSUE_CHECKS.has(r.lossless_check);
+  return r.verdict === filter;
+}
+
+function visibleItems() {
+  const list = items.filter(matchesFilter);
+  if (!sortKey) return list;
   const val = (i) => {
     const r = i.result;
     if (sortKey === "path") return i.path.toLowerCase();
-    if (!r) return sortKey === "verdict" ? 99 : null;
-    if (sortKey === "verdict") return VERDICT_ORDER.indexOf(r.verdict);
+    if (!r) return null;
+    if (sortKey === "verdict") return VERDICT_ORDER.indexOf(r.verdict) * 10 + (r.is_fake ? 0 : 1);
     if (sortKey === "format") return r.codec;
+    if (sortKey === "camelot") return camelotOrder(r.camelot);
     return r[sortKey];
   };
-  return [...items].sort((a, b) => {
+  return list.sort((a, b) => {
     const x = val(a), y = val(b);
-    if (x === y) return 0;
+    if (x === y) return a.id - b.id;
     if (x === null || x === undefined) return 1;
     if (y === null || y === undefined) return -1;
     return (x < y ? -1 : 1) * sortDir;
   });
 }
 
+function fileCell(item, badges = "") {
+  return `<td class="file" title="${esc(item.path)}"><div class="fn">${esc(item.name)}${badges}</div>${item.dir ? `<div class="dir">${esc(item.dir)}</div>` : ""}</td>`;
+}
+
 function rowHTML(item) {
   const r = item.result;
   if (!r) {
-    const label = item.state === "working" ? "analysing" : "queued";
-    return `<td><span class="pill wait">${label}</span></td><td class="file" title="${esc(item.path)}">${esc(item.path)}</td>
-      <td colspan="6"><div class="prog"><i style="width:${(item.progress * 100).toFixed(0)}%"></i></div></td>`;
+    const label = item.state === "working" ? "checking" : "queued";
+    return `<td><span class="pill wait">${label}</span></td>${fileCell(item)}
+      <td colspan="${COLS.length - 2}">${item.state === "working" ? `<div class="prog"><i style="width:${(item.progress * 100).toFixed(0)}%"></i></div>` : ""}</td>`;
   }
   if (r.verdict === "ERROR") {
-    return `<td><span class="pill ERROR">ERROR</span></td><td class="file" title="${esc(item.path)}">${esc(item.path)}</td>
-      <td colspan="6" class="dim">${esc(r.error)}</td>`;
+    return `<td><span class="pill ERROR">ERROR</span></td>${fileCell(item)}<td colspan="${COLS.length - 2}" class="dim">${esc(r.error)}</td>`;
   }
-  const fmt = r.codec ? `${r.codec} · ${(r.sample_rate / 1000).toFixed(r.sample_rate % 1000 ? 1 : 0)} kHz${r.declared_bitrate_kbps ? ` · ${Math.round(r.declared_bitrate_kbps)}k` : ""}` : "";
-  const flag = r.is_fake ? `<span class="flag">FAKE</span>` : r.classification === "lossless-upsampled" ? `<span class="flag soft">UPSAMPLED</span>` : "";
-  return `<td><span class="pill ${r.verdict}">${r.verdict}</span></td>
-    <td class="file" title="${esc(item.path)}">${esc(item.path)} ${flag}</td>
-    <td>${esc(r.quality_label)}</td><td class="dim">${esc(r.estimated_bitrate)}</td>
+  let badges = "";
+  if (r.is_fake) badges += ` <span class="flag">${r.lossless_check === "lossy-source" ? "FAKE LOSSLESS" : "FAKE"}</span>`;
+  const lb = LOSSLESS_BADGE[r.lossless_check];
+  if (lb) badges += ` <span class="flag ${lb[1]}">${lb[0]}</span>`;
+  const fmt = `${r.codec} · ${fmtPy(r.sample_rate / 1000, 1).replace(/\.0$/, "")} kHz${r.bits_per_sample && r.lossless_check ? ` · ${r.bits_per_sample}-bit` : r.declared_bitrate_kbps ? ` · ${Math.round(r.declared_bitrate_kbps)}k` : ""}`;
+  return `<td><span class="pill ${r.verdict}">${r.verdict}</span></td>${fileCell(item, badges)}
+    <td>${esc(r.quality_label)}</td>
     <td class="num">${r.cutoff_hz ? kHz(r.cutoff_hz) : ""}</td>
     <td class="num">${r.equivalent_mp3_kbps ? r.equivalent_mp3_kbps + "k" : ""}</td>
-    <td class="num">${r.verdict !== "ERROR" ? Math.round(r.confidence * 100) + "%" : ""}</td>
+    <td class="num">${Math.round(r.confidence * 100)}%</td>
+    <td class="num">${r.bpm !== null && r.bpm !== undefined ? fmtBpm(r.bpm) : ""}</td>
+    ${r.camelot ? `<td class="key" data-camelot="${esc(r.camelot)}" title="${esc(r.key)} – click to show the tracks that mix with it"><b>${esc(r.camelot)}</b> <span class="dim">${esc(shortKey(r.key))}</span></td>` : "<td></td>"}
+    <td class="num">${r.loudness_lufs !== null && r.loudness_lufs !== undefined ? fmtPy(r.loudness_lufs, 1) : ""}</td>
     <td class="dim fmt">${esc(fmt)}</td>`;
 }
 
@@ -276,10 +364,18 @@ function render() {
   document.body.classList.toggle("has-items", has);
   const head = COLS.map(([k, t]) => `<th data-k="${k}" class="${sortKey === k ? (sortDir > 0 ? "asc" : "desc") : ""}">${t}</th>`).join("");
   $("#results thead").innerHTML = `<tr>${head}</tr>`;
-  $("#results tbody").innerHTML = sortedItems().map((i) =>
-    `<tr data-id="${i.id}" class="${i.id === selected ? "sel" : ""}">${rowHTML(i)}</tr>`).join("");
+  const list = visibleItems();
+  $("#results tbody").innerHTML = list.length
+    ? list.map((i) => `<tr data-id="${i.id}" class="${i.id === selected ? "sel" : ""}">${rowHTML(i)}</tr>`).join("")
+    : `<tr class="empty"><td colspan="${COLS.length}">No files match this filter.</td></tr>`;
   placeDetail();
-  status();
+  updateStatus();
+}
+
+function updateRow(item) {
+  const tr = document.querySelector(`#results tbody tr[data-id="${item.id}"]`);
+  if (tr) tr.innerHTML = rowHTML(item);
+  else if (matchesFilter(item) && !document.querySelector("#results tbody tr[data-id]")) render();
 }
 
 /** Show the detail panel in a row right under the selected file. */
@@ -295,12 +391,6 @@ function placeDetail() {
   tr.after(row);
 }
 
-function updateRow(item) {
-  const tr = document.querySelector(`#results tr[data-id="${item.id}"]`);
-  if (tr) tr.innerHTML = rowHTML(item);   // the detail row is a separate <tr>, untouched
-  else render();
-}
-
 $("#results thead").addEventListener("click", (e) => {
   const th = e.target.closest("th");
   if (!th) return;
@@ -308,39 +398,98 @@ $("#results thead").addEventListener("click", (e) => {
   render();
 });
 $("#results tbody").addEventListener("click", (e) => {
+  const keyCell = e.target.closest("td.key[data-camelot]");
+  if (keyCell && !e.target.closest("#detail")) {
+    harmonic = harmonic === keyCell.dataset.camelot ? null : keyCell.dataset.camelot;
+    render();
+    if (harmonic) flash(`Showing tracks in ${harmonic} and the keys that mix with it`);
+    return;
+  }
   const tr = e.target.closest("tr");
-  if (!tr || tr.classList.contains("detailrow")) return;
+  if (!tr || !tr.dataset.id || e.target.closest("#detail")) return;
   const id = Number(tr.dataset.id);
-  if (id === selected && !$("#detail").hidden) { selected = null; showDetail(null); tr.classList.remove("sel"); placeDetail(); return; }
+  if (id === selected && !$("#detail").hidden) { closeDetail(); return; }
   select(id);
 });
 addEventListener("keydown", (e) => {
-  if (!["ArrowDown", "ArrowUp"].includes(e.key) || selected === null || e.target.closest("input")) return;
-  const list = sortedItems(), i = list.findIndex((x) => x.id === selected);
+  if (e.target.closest("input")) return;
+  if (e.key === "Escape" && selected !== null) { closeDetail(); return; }
+  if (!["ArrowDown", "ArrowUp"].includes(e.key) || selected === null) return;
+  const list = visibleItems(), i = list.findIndex((x) => x.id === selected);
   const n = list[i + (e.key === "ArrowDown" ? 1 : -1)];
-  if (n) { e.preventDefault(); select(n.id); document.querySelector(`#results tr[data-id="${n.id}"]`)?.scrollIntoView({ block: "nearest" }); }
+  if (n) { e.preventDefault(); select(n.id); }
 });
+
+function closeDetail() {
+  const id = selected;
+  selected = null;
+  showDetail(null);
+  document.querySelector(`#results tr[data-id="${id}"]`)?.classList.remove("sel");
+  placeDetail();
+}
 
 function select(id) {
   selected = id;
-  for (const tr of document.querySelectorAll("#results tbody tr")) tr.classList.toggle("sel", Number(tr.dataset.id) === id);
-  showDetail(items.find((i) => i.id === id) || null);
-  placeDetail();
+  for (const tr of document.querySelectorAll("#results tbody tr[data-id]")) tr.classList.toggle("sel", Number(tr.dataset.id) === id);
   const it = items.find((i) => i.id === id);
+  showDetail(it || null);
+  placeDetail();
   if (it?.view) drawSpectrogram($("#spec"), it.view, it.result);   // width may have changed
+  document.querySelector(`#results tr[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" });
 }
 
-function status() {
-  const done = items.filter((i) => i.result);
-  const c = {};
-  for (const i of done) c[i.result.verdict] = (c[i.result.verdict] || 0) + 1;
-  const fakes = done.filter((i) => i.result.is_fake).length;
-  const left = items.length - done.length;
-  $("#counts").innerHTML = ["PASS", "BORDERLINE", "FAIL", "INCONCLUSIVE", "ERROR"]
-    .filter((k) => c[k]).map((k) => `<span class="pill ${k}">${c[k]} ${k}</span>`).join(" ")
-    + (fakes ? ` <span class="flag">${fakes} FAKE</span>` : "")
-    + (left ? ` <span class="dim">${running ? "analysing" : "queued"}: ${left}</span>` : "");
+// ------------------------------------------------------------------ status, filters
+let statusQueued = false;
+function scheduleStatus() {
+  if (statusQueued) return;
+  statusQueued = true;
+  requestAnimationFrame(() => { statusQueued = false; updateStatus(); });
 }
+
+function updateStatus() {
+  const done = items.filter((i) => i.result);
+  const c = { all: items.length };
+  for (const i of done) c[i.result.verdict] = (c[i.result.verdict] || 0) + 1;
+  c.FAKE = done.filter((i) => i.result.is_fake).length;
+  c.LOSSLESS = done.filter((i) => ISSUE_CHECKS.has(i.result.lossless_check)).length;
+  const chips = [["all", "All"], ["FAIL", "FAIL"], ["BORDERLINE", "BORDERLINE"], ["INCONCLUSIVE", "INCONCLUSIVE"],
+    ["ERROR", "ERROR"], ["PASS", "PASS"], ["FAKE", "FAKE"], ["LOSSLESS", "Lossless issues"]];
+  $("#counts").innerHTML = chips.filter(([k]) => k === "all" || c[k] || filter === k).map(([k, label]) =>
+    `<button class="chip ${k} ${filter === k ? "on" : ""}" data-f="${k}">${label} <b>${(c[k] || 0).toLocaleString()}</b></button>`).join("")
+    + (harmonic ? `<button class="chip on harm" data-f="harm" title="Show all keys again">Mixes with ${esc(harmonic)} ✕</button>` : "");
+
+  const total = items.length, finished = done.length;
+  const prog = $("#overall");
+  if (running || finished < total) {
+    const el = (performance.now() - batch.start) / 1000;
+    const rate = batch.done / Math.max(el, 0.001);
+    const left = total - finished;
+    const eta = batch.done >= 2 && rate > 0 ? left / rate : null;
+    prog.hidden = false;
+    prog.querySelector("i").style.width = `${total ? finished / total * 100 : 0}%`;
+    $("#overallText").textContent = `${running ? "Checking" : "Paused"}: ${finished.toLocaleString()} of ${total.toLocaleString()}`
+      + (running && batch.done >= 2 ? ` · ${rate >= 1 ? rate.toFixed(1) + " files/s" : (1 / rate).toFixed(1) + " s/file"}` : "")
+      + (running && eta !== null ? ` · about ${fmtDuration(eta)} left` : "")
+      + (running ? ` · ${JOBS} at a time` : "");
+  } else {
+    prog.hidden = true;
+    $("#overallText").textContent = total ? `${finished.toLocaleString()} file${finished === 1 ? "" : "s"} checked` : "";
+  }
+}
+
+function fmtDuration(s) {
+  if (s < 60) return `${Math.max(1, Math.round(s))} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
+}
+
+$("#counts").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (b.dataset.f === "harm") { harmonic = null; render(); return; }
+  filter = filter === b.dataset.f ? "all" : b.dataset.f;
+  render();
+});
 
 let flashTimer;
 function flash(msg) {
@@ -356,36 +505,58 @@ function showDetail(item) {
   if (!item || !item.result) { box.hidden = true; return; }
   box.hidden = false;
   const r = item.result;
-  const rows = r.verdict === "ERROR" ? [] : [
-    ["Usable frequency range", r.cutoff_hz ? `up to ${kHz(r.cutoff_hz)}` : "–"],
-    ["Estimated source", r.estimated_bitrate],
-    ["≈ MP3 equivalent", r.equivalent_mp3_kbps ? `${r.equivalent_mp3_kbps} kbps` : "–"],
-    ["Confidence", `${Math.round(r.confidence * 100)}%`],
-    ["Encoder signature", r.encoder_signature ? `yes – ${r.detection}` : `no${r.detection ? ` (${r.detection})` : ""}`],
-    ["High-frequency energy", r.high_freq_energy],
-    ["Cliff / floor depth", `${r.cliff_drop_db} dB / ${r.floor_depth_db} dB`],
-    ["Cut-off per slice", `${r.slice_cutoffs_hz.map((c) => fmtPy(c / 1000, 1)).join(", ")} kHz`],
-    ["Format", `${r.codec} (${r.container}), ${r.sample_rate} Hz, ${r.channels} ch${r.bits_per_sample ? `, ${r.bits_per_sample}-bit` : ""}`],
-    ["Declared bitrate", r.declared_bitrate_kbps ? `${Math.round(r.declared_bitrate_kbps)} kbps` : "–"],
-    ["Analysed", `${Math.round(r.analysed_s)} of ${Math.round(r.duration_s)} s`],
-  ];
   $("#dVerdict").className = `big ${r.verdict}`;
   $("#dVerdict").textContent = r.verdict;
   $("#dLabel").textContent = r.quality_label || "";
   $("#dName").textContent = item.path;
-  $("#dSummary").textContent = r.summary;
-  $("#dNotes").innerHTML = r.notes.map((n) => `<li class="${n.startsWith("FAKE") ? "fake" : ""}">${esc(n)}</li>`).join("");
+  $("#dExplain").innerHTML = explainHTML(r, minCutoff());
+  $("#dTrack").innerHTML = trackHTML(r);
+  const notes = r.notes.filter((n) => !/^(FAKE|PROBABLY NOT|PADDED)/.test(n));
+  $("#dNotes").innerHTML = notes.map((n) => `<li>${esc(n)}</li>`).join("");
+  const rows = r.verdict === "ERROR" ? [] : [
+    ["Verdict detail", r.summary],
+    ["Usable frequency range", r.cutoff_hz ? `up to ${kHz(r.cutoff_hz)}` : "–"],
+    ["Estimated source", r.estimated_bitrate],
+    ["≈ MP3 equivalent", r.equivalent_mp3_kbps ? `${r.equivalent_mp3_kbps} kbps` : "–"],
+    ["Confidence", `${Math.round(r.confidence * 100)}%`],
+    ["Lossless check", r.lossless_check ? LOSSLESS_CHECK_LABELS[r.lossless_check] : "n/a (lossy format)"],
+    ["Encoder signature", r.encoder_signature ? `yes – ${r.detection}` : `no${r.detection ? ` (${r.detection})` : ""}`],
+    ["Cliff / floor depth", `${r.cliff_drop_db} dB / ${r.floor_depth_db} dB`],
+    ["Level below cliff", r.pre_cliff_db !== null ? `${r.pre_cliff_db} dB vs 2–8 kHz` : "–"],
+    ["Slices agreeing", `${r.slices_agreeing} of ${r.slices_total}`],
+    ["Cut-off per slice", `${r.slice_cutoffs_hz.map((c) => fmtPy(c / 1000, 1)).join(", ")} kHz`],
+    ["Format", `${r.codec} (${r.container}), ${r.sample_rate} Hz, ${r.channels} ch${r.bits_per_sample ? `, ${r.bits_per_sample}-bit` : ""}`],
+    ["Bits in use", r.effective_bits ? `${r.effective_bits} of ${r.bits_per_sample}` : "–"],
+    ["Declared bitrate", r.declared_bitrate_kbps ? `${Math.round(r.declared_bitrate_kbps)} kbps` : "–"],
+    ["Analysed", `${Math.round(r.analysed_s)} of ${Math.round(r.duration_s)} s`],
+  ];
+  if (r.bpm_confidence !== null && r.bpm_confidence !== undefined) {
+    rows.push(["Tempo", r.bpm !== null ? `${fmtPy(r.bpm, 2)} BPM (beat clarity ${Math.round(r.bpm_confidence * 100)}%)` : `none (beat clarity ${Math.round(r.bpm_confidence * 100)}%)`]);
+  }
+  if (r.key_confidence !== null && r.key_confidence !== undefined) {
+    rows.push(["Key", `${r.key ? `${r.key} (${r.camelot})` : "none"}, profile fit ${fmtPy(r.key_confidence, 2)}`]);
+  }
+  if (r.loudness_lufs !== null && r.loudness_lufs !== undefined) {
+    rows.push(["Loudness / true peak", `${r.loudness_lufs} LUFS / ${r.true_peak_dbtp} dBTP (PLR ${r.plr_db} dB)`]);
+  }
+  if (r.phase_correlation !== null && r.phase_correlation !== undefined) {
+    rows.push(["Stereo", `width ${r.stereo_width_pct} %, correlation ${r.phase_correlation}, out of phase ${r.out_of_phase_pct} %`]);
+  }
   $("#dInfo").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("");
+  $("#dMeasure").hidden = r.verdict === "ERROR";
   const canvas = $("#spec");
+  $("#specBox").hidden = r.verdict === "ERROR";
   canvas.hidden = !item.view;
-  $("#noview").hidden = !!item.view || r.verdict === "ERROR";
+  $("#noview").hidden = !!item.view;
   if (item.view) drawSpectrogram(canvas, item.view, r);
 }
 
 $("#detail").addEventListener("click", (e) => {
-  if (e.target.id !== "noviewBtn") return;
-  const item = items.find((i) => i.id === selected);
-  if (item) { item.state = "queued"; item.result = null; render(); run(); }
+  if (e.target.id === "noviewBtn") {
+    const item = items.find((i) => i.id === selected);
+    if (item) { item.state = "queued"; item.result = null; render(); run(); }
+  }
+  if (e.target.id === "closeDetail") closeDetail();
 });
 
 // ------------------------------------------------------------------ spectrogram
@@ -405,17 +576,17 @@ const MARKERS = [[16750, "128k"], [18850, "192k"], [19550, "256k"], [20250, "320
 function drawSpectrogram(canvas, v, r) {
   const dpr = window.devicePixelRatio || 1;
   const W = canvas.clientWidth, H = canvas.clientHeight;
+  if (!W || !H) return;
   canvas.width = W * dpr; canvas.height = H * dpr;
   const g = canvas.getContext("2d");
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, W, H);
-  const padL = 44, padB = 26, padT = 8, gap = 14;
-  const sideW = Math.max(120, Math.round(W * 0.2));
+  const padL = 40, padB = 24, padT = 8, gap = 12;
+  const sideW = Math.max(110, Math.round(W * 0.22));
   const sw = W - padL - sideW - gap - 8, sh = H - padT - padB;
   const topHz = v.topHz;
   const yOf = (hz) => padT + sh - (hz / topHz) * sh;
 
-  // image
   const img = new ImageData(v.cols, v.rows);
   for (let c = 0; c < v.cols; c++) {
     for (let row = 0; row < v.rows; row++) {
@@ -428,22 +599,20 @@ function drawSpectrogram(canvas, v, r) {
   g.imageSmoothingEnabled = true;
   g.drawImage(off, padL, padT, sw, sh);
 
-  // axes
   g.font = "11px ui-sans-serif, system-ui, sans-serif";
   g.fillStyle = "#8a8780"; g.strokeStyle = "#2a2b2f"; g.lineWidth = 1;
   const kStep = topHz > 30000 ? 8 : topHz > 15000 ? 4 : 2;
   for (let k = 0; k * 1000 <= topHz; k += kStep) {
     const y = yOf(k * 1000);
-    g.fillText(`${k}k`, 8, y + 4);
+    g.fillText(`${k}k`, 6, y + 4);
     g.beginPath(); g.moveTo(padL + sw + gap, y + 0.5); g.lineTo(W - 8, y + 0.5); g.stroke();
   }
   const secs = v.seconds, tStep = [5, 10, 15, 30, 60, 120, 300, 600].find((s) => secs / s <= 8) || 1200;
   for (let t = 0; t <= secs; t += tStep) {
     const x = padL + t / secs * sw;
-    g.fillText(t >= 60 ? `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}` : `${t}s`, x - 8, H - 8);
+    g.fillText(t >= 60 ? `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}` : `${t}s`, x - 8, H - 7);
   }
 
-  // mean spectrum
   const sx0 = padL + sw + gap, sx1 = W - 8;
   const lo = v.vmin - 20, hi = v.vmax + 5;
   const xOf = (db) => sx0 + Math.max(0, Math.min(1, (db - lo) / (hi - lo))) * (sx1 - sx0);
@@ -453,7 +622,6 @@ function drawSpectrogram(canvas, v, r) {
     row ? g.lineTo(x, y) : g.moveTo(x, y);
   }
   g.stroke();
-  // bitrate markers
   g.setLineDash([2, 3]); g.strokeStyle = "#55555a"; g.fillStyle = "#77767a";
   let lastLabelY = Infinity;
   for (const [hz, label] of MARKERS) {
@@ -463,7 +631,6 @@ function drawSpectrogram(canvas, v, r) {
     if (lastLabelY - y >= 12) { g.fillText(label, sx1 - 30, y - 3); lastLabelY = y; }
   }
   g.setLineDash([]);
-  // detected cut-off
   if (r.cutoff_hz && r.cutoff_hz < topHz) {
     const y = yOf(r.cutoff_hz);
     g.strokeStyle = VERDICT_COLOR[r.verdict] || "#fff"; g.lineWidth = 1.5; g.setLineDash([6, 4]);
@@ -491,17 +658,23 @@ addEventListener("resize", () => { const it = items.find((i) => i.id === selecte
 function loadHistory() {
   try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); } catch { return []; }
 }
-function addHistory(r) {
-  try {
-    const h = loadHistory();
-    h.push(r);
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(h.slice(-HISTORY_MAX)));
-  } catch { /* storage full or disabled */ }
-  renderHistory();
+let historyBuffer = [], historyTimer = null;
+function addHistory(r) {               // batched: writing localStorage per file is slow for big folders
+  historyBuffer.push(r);
+  if (historyTimer) return;
+  historyTimer = setTimeout(() => {
+    historyTimer = null;
+    try {
+      const h = loadHistory().concat(historyBuffer);
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(h.slice(-HISTORY_MAX)));
+    } catch { /* storage full or disabled */ }
+    historyBuffer = [];
+    renderHistory();
+  }, 1500);
 }
 function renderHistory() {
   const h = loadHistory();
-  $("#hCount").textContent = h.length;
+  $("#hCount").textContent = h.length.toLocaleString();
   if (!$("#history").open) return;
   $("#hTable tbody").innerHTML = h.slice().reverse().slice(0, 500).map((r) => `<tr>
     <td class="dim">${esc(r.checked_at.replace("T", " "))}</td><td><span class="pill ${r.verdict}">${r.verdict}</span></td>

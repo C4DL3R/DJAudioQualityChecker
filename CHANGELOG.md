@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.2.0
+- **Mass checks** in the web version. Drop a whole folder (or several) and files are checked in
+  parallel, with overall progress, files/s and time left.
+  - The list shows the folder of each file. It can be filtered by verdict, by FAKE or by lossless
+    issue, and searched by name.
+  - Export CSV and Copy paths work on the files shown.
+- **Detailed explanation** when you click a file:
+  - a plain answer ("Yes / Almost / No")
+  - what the file claims vs. what the audio shows
+  - a scale with the cut-offs of real encodes
+  - a checklist of the evidence
+  - advice on what to do
+- **Lossless checks** for FLAC/WAV/AIFF/ALAC: fake lossless (lossy source), a "lossy source?" warning
+  for cut-offs exactly at 320 kbps, upsampled hi-res and padded bit depth (e.g. 16 bits in a 24-bit file).
+- Long files (over 20 min) are sampled at 8 points instead of decoded whole. Quick mode now takes
+  3 × 30 s spread over the track.
+- **Track info** (new `track_features.py`, ported to `web/features.js`):
+  - tempo (BPM)
+  - key with Camelot code; click a key in the list to see the tracks that mix with it
+  - energy 1–10 and a rough mood
+- **Mix report**:
+  - integrated loudness (BS.1770, gated LUFS)
+  - true peak (4× oversampled)
+  - dynamics (PLR)
+  - stereo width, L/R correlation and mono compatibility
+  - frequency balance
+- New CSV/JSON fields: `bpm`, `key`, `camelot`, `energy`, `mood`, `loudness_lufs`, `true_peak_dbtp`
+  and more. CLI `--no-track-info` (and the web "Track info" switch) skip them for faster checks.
+
 ## 1.1.0
 - **Web version** for GitHub Pages: `index.html` + `web/`. Everything runs in the browser and nothing
   is uploaded. You can drop files or whole folders.

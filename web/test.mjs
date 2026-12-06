@@ -74,6 +74,11 @@ for (const f of files) {
   // probe.js vs ffprobe
   if (info.sampleRate !== r.sample_rate) fail(name, `probe sample rate ${info.sampleRate} != ${r.sample_rate}`);
   if (info.codec !== r.codec) fail(name, `probe codec ${info.codec} != ${r.codec}`);
+  // duration estimate from headers (used to sample long files)
+  if (info.durationEst !== undefined && r.duration_s > 1 && Math.abs(info.durationEst - r.duration_s) / r.duration_s > 0.03) {
+    fail(name, `probe duration ${info.durationEst.toFixed(2)} s != ${r.duration_s.toFixed(2)} s`);
+  }
+  if (info.durationEst === undefined && r.duration_s > 1) console.log(`  note ${name}: no duration estimate from headers (${info.codec})`);
   // the browser path for PCM files
   if (info.pcm) {
     const mine = decodePCM(u8, info.pcm), theirs = ffmpegDecode(f, info.channels > 2 ? 99 : info.channels);
@@ -95,17 +100,27 @@ for (const f of files) {
   const { result: j } = analysePCM(f, chs, meta, {});
   const ms = performance.now() - t0;
   const diffs = [];
-  for (const k of ["verdict", "classification", "is_fake", "encoder_signature", "equivalent_mp3_kbps", "detection"]) {
+  for (const k of ["verdict", "classification", "is_fake", "encoder_signature", "equivalent_mp3_kbps", "detection",
+    "slices_agreeing", "slices_total", "lossless_check", "effective_bits"]) {
     if (j[k] !== r[k]) diffs.push(`${k}: js=${j[k]} py=${r[k]}`);
   }
   if (Math.abs((j.cutoff_hz || 0) - (r.cutoff_hz || 0)) > 100) diffs.push(`cutoff: js=${j.cutoff_hz} py=${r.cutoff_hz}`);
+  if (Math.abs((j.pre_cliff_db ?? 0) - (r.pre_cliff_db ?? 0)) > 0.5) diffs.push(`pre_cliff_db: js=${j.pre_cliff_db} py=${r.pre_cliff_db}`);
+  if ((j.corr_above === null) !== (r.corr_above === null) || Math.abs((j.corr_above ?? 0) - (r.corr_above ?? 0)) > 0.05) diffs.push(`corr_above: js=${j.corr_above} py=${r.corr_above}`);
   if (Math.abs(j.confidence - r.confidence) > 0.05) diffs.push(`confidence: js=${j.confidence} py=${r.confidence}`);
+  // track info and mix report (track_features.py / features.js)
+  for (const k of ["key", "camelot", "mood", "energy"]) if (j[k] !== r[k]) diffs.push(`${k}: js=${j[k]} py=${r[k]}`);
+  for (const [k, tol] of [["bpm", 0.05], ["bpm_confidence", 0.02], ["key_confidence", 0.02], ["loudness_lufs", 0.1],
+    ["true_peak_dbtp", 0.1], ["plr_db", 0.1], ["stereo_width_pct", 0.1], ["phase_correlation", 0.01],
+    ["out_of_phase_pct", 0.1], ["bass_pct", 0.1], ["mid_pct", 0.1], ["treble_pct", 0.1]]) {
+    if ((j[k] === null) !== (r[k] === null) || Math.abs((j[k] ?? 0) - (r[k] ?? 0)) > tol + 1e-9) diffs.push(`${k}: js=${j[k]} py=${r[k]}`);
+  }
   if (j.summary !== r.summary) diffs.push(`summary differs:\n      js: ${j.summary}\n      py: ${r.summary}`);
   if (JSON.stringify(j.notes) !== JSON.stringify(r.notes)) diffs.push(`notes: js=${JSON.stringify(j.notes)} py=${JSON.stringify(r.notes)}`);
   // declared bitrate as the browser would compute it (informational, ffprobe differs a little)
   const decl = declaredKbps(info, u8.length, chs[0].length / r.sample_rate);
   if (diffs.length) fail(name, diffs.join("; "));
-  else console.log(`  ok   ${name}: ${j.verdict} ${j.cutoff_hz} Hz (${ms.toFixed(0)} ms; declared ${decl ? decl.toFixed(0) : "-"} vs ffprobe ${r.declared_bitrate_kbps ?? "-"} kbps)`);
+  else console.log(`  ok   ${name}: ${j.verdict} ${j.cutoff_hz} Hz, ${j.bpm ?? "-"} BPM ${j.camelot || "-"} ${j.loudness_lufs} LUFS (${ms.toFixed(0)} ms; declared ${decl ? decl.toFixed(0) : "-"} vs ffprobe ${r.declared_bitrate_kbps ?? "-"} kbps)`);
 }
 console.log(failures ? `\n${failures} problem(s)` : `\nall ${files.length} files match the Python reference`);
 process.exit(failures ? 1 : 0);

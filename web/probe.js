@@ -92,6 +92,15 @@ function probeMpeg(u8, dv, info, start) {
         info.sampleRate = info.decodeRate = ADTS_SR[srIdx];
         info.channels = ((u8[i + 2] & 1) << 2) | (u8[i + 3] >> 6);
         info.audioBytes = u8.length - i;
+        info.audioOffset = i;
+        info.sliceable = "mpeg";
+        let p = i, n = 0;                       // average frame length of the first frames
+        while (n < 64 && p + 7 < u8.length && u8[p] === 0xff && (u8[p + 1] & 0xf6) === 0xf0) {
+          const l = ((u8[p + 3] & 3) << 11) | (u8[p + 4] << 3) | (u8[p + 5] >> 5);
+          if (l < 7) break;
+          p += l; n++;
+        }
+        if (n) info.durationEst = (info.audioBytes / ((p - i) / n)) * 1024 / info.sampleRate;
         return info;
       }
     }
@@ -105,12 +114,20 @@ function probeMpeg(u8, dv, info, start) {
     info.channels = h.chMode === 3 ? 1 : 2;
     // Xing/Info/VBRI header in the first frame => VBR (Xing) or CBR (Info)
     const sideInfo = h.v === 1 ? (h.chMode === 3 ? 17 : 32) : (h.chMode === 3 ? 9 : 17);
-    const x = str(u8, i + 4 + sideInfo, 4);
+    const xo = i + 4 + sideInfo, x = str(u8, xo, 4);
     const isVbr = x === "Xing" || str(u8, i + 4 + 32, 4) === "VBRI";
     if (!isVbr) info.cbrKbps = h.kbps;
     let end = u8.length;
     if (end >= 128 && str(u8, end - 128, 3) === "TAG") end -= 128;
     info.audioBytes = end - i;
+    info.audioOffset = i;
+    info.sliceable = "mpeg";
+    const spf = h.layer === 1 ? 384 : (h.layer === 3 && h.v === 2 ? 576 : 1152);
+    let frames = 0;
+    if ((x === "Xing" || x === "Info") && (dv.getUint32(xo + 4) & 1)) frames = dv.getUint32(xo + 8);
+    else if (str(u8, i + 4 + 32, 4) === "VBRI") frames = dv.getUint32(i + 4 + 32 + 14);
+    if (frames) info.durationEst = frames * spf / h.sr;
+    else if (h.kbps) info.durationEst = info.audioBytes * 8 / (h.kbps * 1000);
     return info;
   }
   return info;
@@ -128,10 +145,14 @@ function probeFlac(u8, dv, info, off, container) {
       info.sampleRate = info.decodeRate = (u8[p + 10] << 12) | (u8[p + 11] << 4) | (u8[p + 12] >> 4);
       info.channels = ((u8[p + 12] >> 1) & 7) + 1;
       info.bitsPerSample = (((u8[p + 12] & 1) << 4) | (u8[p + 13] >> 4)) + 1;
+      const total = (u8[p + 13] & 0x0f) * 2 ** 32 + dv.getUint32(p + 14);
+      if (total && info.sampleRate) info.durationEst = total / info.sampleRate;
     }
     off += 4 + len;
   }
   info.audioBytes = u8.length - off;
+  info.audioOffset = off;
+  if (container === "flac") info.sliceable = "flac";
   return info;
 }
 
@@ -167,6 +188,7 @@ function probeWav(u8, dv, info) {
   else if (fmt.tag === 3) info.codec = `pcm_f${fmt.bits}le`;
   else if (fmt.tag === 0x55) info.codec = "mp3";
   else info.codec = `wav_format_0x${fmt.tag.toString(16)}`;
+  if (fmt.align && fmt.sr) info.durationEst = dataLen / fmt.align / fmt.sr;
   if ((fmt.tag === 1 || fmt.tag === 3) && dataOff >= 0) {
     info.pcm = { off: dataOff, len: dataLen, bits: fmt.bits, float: fmt.tag === 3, little: true,
       unsigned8: true, ch: fmt.ch, align: fmt.align || (fmt.ch * fmt.bits / 8) };
@@ -208,6 +230,7 @@ function probeAiff(u8, dv, info) {
   else if (c === "fl32" || c === "FL32") { info.codec = "pcm_f32be"; float = true; info.bitsPerSample = 32; }
   else if (c === "fl64" || c === "FL64") { info.codec = "pcm_f64be"; float = true; info.bitsPerSample = 64; }
   else { info.codec = `aifc_${c.trim()}`; return info; }
+  if (comm.sr && comm.ch) info.durationEst = ssndLen / (comm.ch * Math.ceil(info.bitsPerSample / 8)) / comm.sr;
   if (ssnd >= 0) {
     const bits = info.bitsPerSample;
     info.pcm = { off: ssnd, len: ssndLen, bits, float, little, unsigned8: false, ch: comm.ch,
@@ -258,6 +281,25 @@ function probeOgg(u8, dv, info) {
     probeFlac(u8, dv, info, body + 13, "ogg");
     info.audioBytes = u8.length;
   }
+  // header pages have granule 0; audio starts at the first page with a granule > 0
+  let off = 0, firstAudio = -1;
+  while (off + 27 <= u8.length && str(u8, off, 4) === "OggS") {
+    const gLo = dv.getUint32(off + 6, true), gHi = dv.getUint32(off + 10, true);
+    let len = 27 + u8[off + 26];
+    for (let k = 0; k < u8[off + 26]; k++) len += u8[off + 27 + k];
+    if ((gLo || gHi) && gHi !== 0xffffffff) { firstAudio = off; break; }
+    off += len;
+  }
+  for (let p = u8.length - 27; p >= Math.max(0, u8.length - 131072); p--) {
+    if (u8[p] === 0x4f && str(u8, p, 4) === "OggS") {
+      const g = dv.getUint32(p + 6, true) + dv.getUint32(p + 10, true) * 2 ** 32;
+      const preSkip = info.codec === "opus" ? dv.getUint16(body + 10, true) : 0;
+      const rate = info.codec === "opus" ? 48000 : info.sampleRate;
+      if (rate) info.durationEst = Math.max(0, g - preSkip) / rate;
+      break;
+    }
+  }
+  if (firstAudio > 0) { info.audioOffset = firstAudio; info.sliceable = "ogg"; }
   return info;
 }
 
@@ -277,6 +319,12 @@ function probeMp4(u8, dv, info) {
       else if (size === 0) size = end - off;
       if (size < hdr) break;
       if (type === "mdat") mdatBytes += Math.min(size, end - off) - hdr;
+      else if (type === "mvhd") {
+        const v = u8[off + hdr];
+        const ts = dv.getUint32(off + hdr + (v === 1 ? 20 : 12));
+        const du = v === 1 ? dv.getUint32(off + hdr + 24) * 2 ** 32 + dv.getUint32(off + hdr + 28) : dv.getUint32(off + hdr + 16);
+        if (ts) info.durationEst = du / ts;
+      }
       else if (CONTAINER_ATOMS.has(type)) walk(off + hdr, Math.min(off + size, end), depth + 1);
       else if (type === "stsd" && !found) {
         const e = off + hdr + 8;                   // version/flags + entry count
@@ -345,4 +393,107 @@ export function declaredKbps(info, fileSize, duration) {
   if (!duration) return null;
   const bytes = ["flac", "alac"].includes(info.codec) ? fileSize : info.audioBytes;
   return bytes * 8 / duration / 1000;
+}
+
+// ---- sampling long files -------------------------------------------------
+/**
+ * Pick `count` segments of `segSec` seconds spread evenly over a track of `dur` seconds.
+ * Returns [[startSec, lenSec], ...] or null when the track is short enough to take whole.
+ */
+export function planSegments(dur, count, segSec) {
+  if (!dur || dur <= count * segSec * 1.1) return null;
+  const out = [];
+  const usable = dur - segSec;
+  for (let k = 0; k < count; k++) out.push([usable * (k + 0.5) / count, segSec]);
+  return out;
+}
+
+function nextOggPage(u8, p) {
+  for (let i = p; i + 4 <= u8.length; i++) if (u8[i] === 0x4f && str(u8, i, 4) === "OggS") return i;
+  return u8.length;
+}
+const CRC8 = (() => {
+  const t = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 0x80 ? ((c << 1) ^ 0x07) & 0xff : (c << 1) & 0xff;
+    t[i] = c;
+  }
+  return t;
+})();
+/** Next real FLAC frame: sync code plus a frame header whose CRC-8 checks out. */
+function nextFlacFrame(u8, p) {
+  for (let i = p; i + 16 <= u8.length; i++) {
+    if (u8[i] !== 0xff || (u8[i + 1] & 0xfe) !== 0xf8) continue;
+    const bs = u8[i + 2] >> 4, sr = u8[i + 2] & 0xf, chan = u8[i + 3] >> 4, ss = (u8[i + 3] >> 1) & 7;
+    if (bs === 0 || sr === 15 || chan > 10 || ss === 3 || ss === 7 || (u8[i + 3] & 1)) continue;
+    let q = i + 4;                                   // UTF-8 coded frame/sample number
+    const b0 = u8[q];
+    let extra = b0 < 0x80 ? 0 : b0 >= 0xfe ? 6 : b0 >= 0xfc ? 5 : b0 >= 0xf8 ? 4 : b0 >= 0xf0 ? 3 : b0 >= 0xe0 ? 2 : b0 >= 0xc0 ? 1 : -1;
+    if (extra < 0) continue;
+    q += 1 + extra;
+    if (bs === 6) q += 1; else if (bs === 7) q += 2;
+    if (sr === 12) q += 1; else if (sr === 13 || sr === 14) q += 2;
+    let crc = 0;
+    for (let k = i; k < q; k++) crc = CRC8[crc ^ u8[k]];
+    if (crc === u8[q]) return i;
+  }
+  return u8.length;
+}
+/** Next MPEG audio / ADTS frame that is followed by another valid frame. */
+function nextMpegFrame(u8, p) {
+  for (let i = p; i + 8 <= u8.length; i++) {
+    if (u8[i] !== 0xff) continue;
+    if ((u8[i + 1] & 0xf6) === 0xf0) {             // ADTS
+      const l = ((u8[i + 3] & 3) << 11) | (u8[i + 4] << 3) | (u8[i + 5] >> 5);
+      if (l > 7 && i + l + 1 < u8.length && u8[i + l] === 0xff && (u8[i + l + 1] & 0xf6) === 0xf0) return i;
+      continue;
+    }
+    const h = parseMpegHeader(u8, i);
+    if (!h) continue;
+    const h2 = parseMpegHeader(u8, i + h.len);
+    if (h2 && h2.sr === h.sr && h2.layer === h.layer) return i;
+  }
+  return u8.length;
+}
+
+/**
+ * Build a smaller, still decodable file from segments of a long one, so the browser
+ * never has to decode an hour of audio. MPEG audio and ADTS resync on any byte,
+ * FLAC and Ogg are cut on frame / page boundaries behind their headers.
+ * Returns a Uint8Array, or null if this format can't be cut (MP4, WebM, ...).
+ */
+export function sampleFile(u8, info, segments) {
+  if (!info.sliceable || !info.durationEst || !segments) return null;
+  const a0 = info.audioOffset, bytes = info.audioBytes, perSec = bytes / info.durationEst;
+  const parts = [];
+  if (info.sliceable !== "mpeg") parts.push(u8.subarray(0, a0));       // headers
+  for (const [start, len] of segments) {
+    let p0 = Math.floor(a0 + start * perSec), p1 = Math.min(a0 + bytes, Math.floor(a0 + (start + len) * perSec));
+    if (info.sliceable === "ogg") { p0 = nextOggPage(u8, p0); p1 = nextOggPage(u8, p1); }
+    if (info.sliceable === "flac") { p0 = nextFlacFrame(u8, p0); p1 = nextFlacFrame(u8, p1); }
+    if (info.sliceable === "mpeg") { p0 = nextMpegFrame(u8, p0); p1 = nextMpegFrame(u8, p1); }
+    if (p1 > p0) parts.push(u8.subarray(p0, p1));
+  }
+  const total = parts.reduce((n, x) => n + x.length, 0);
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const x of parts) { out.set(x, o); o += x.length; }
+  return out;
+}
+
+/** Decode only some time ranges of a PCM file (WAV/AIFF). */
+export function decodePCMSegments(u8, pcm, sampleRate, segments) {
+  const align = pcm.align || pcm.ch * Math.ceil(pcm.bits / 8);
+  const total = Math.floor(pcm.len / align);
+  const pieces = segments.map(([start, len]) => {
+    const f0 = Math.min(total, Math.floor(start * sampleRate)), f1 = Math.min(total, Math.floor((start + len) * sampleRate));
+    return decodePCM(u8, { ...pcm, off: pcm.off + f0 * align, len: (f1 - f0) * align });
+  });
+  return pieces[0].map((_, c) => {
+    const n = pieces.reduce((k, p) => k + p[c].length, 0), out = new Float32Array(n);
+    let o = 0;
+    for (const p of pieces) { out.set(p[c], o); o += p[c].length; }
+    return out;
+  });
 }

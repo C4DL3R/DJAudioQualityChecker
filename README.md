@@ -9,14 +9,32 @@ as a 320 kbps MP3, whatever the file says about itself. It finds:
 - **Upsampled "hi-res"**: 44.1/48 kHz audio blown up to 96 kHz or more
 - Sample rates too low to hold 320-class audio
 
+It also reports **track info**: tempo (BPM), key with its Camelot code, and energy/mood.
+It adds a short **mix report**: loudness in LUFS, true peak, dynamics, stereo/mono compatibility
+and frequency balance.
+
 ## Use it in the browser
 
 Open the GitHub Pages site for this repo, then drop files or whole folders on it.
 The analysis runs **in your browser**: nothing is uploaded.
 
-- Click a row to see the reasoning and a spectrogram with the detected cut-off.
-- **Export CSV** saves the report. **History** keeps every check in this browser.
-- **Pass at ≥ … kHz** changes the threshold. **Quick** analyses only the first 90 s.
+- **Mass checks**: drop a whole music folder. Files are checked several at a time, and the list fills
+  in as results arrive.
+  - Filter by verdict (FAIL, FAKE, lossless issues…) or search by name.
+  - **Export CSV** or **Copy paths** for the files shown.
+- **Click a file** for the detailed explanation:
+  - the answer in plain words
+  - what the file claims vs. what the audio shows
+  - where its cut-off sits next to real encodes
+  - the evidence checklist and what to do about it
+  - track info, the mix report and the spectrogram
+- Click a **key** (e.g. `8A`) to list the tracks that mix harmonically with it: the same Camelot number
+  with the other letter, or one step either way.
+- **Pass at ≥ … kHz** changes the threshold.
+- **Quick** analyses 3 × 30 s per file.
+- Untick **Track info** for a faster quality-only check.
+- Files longer than 20 minutes are sampled at 8 points.
+- **History** keeps every check in this browser.
 
 Chrome, Edge and Firefox decode MP3, FLAC, WAV, AIFF, AAC/M4A, Ogg Vorbis and Opus.
 ALAC needs Safari. For WMA, MP2, APE and similar formats use the desktop version.
@@ -37,7 +55,7 @@ Requirements: Python 3.9+, **FFmpeg** on PATH, and `pip install -r requirements.
   check.bat --show-history 20
   ```
   Other options: `--json FILE`, `-j N`, `--max-seconds N`, `--min-cutoff HZ`, `--no-recursive`,
-  `--no-history`, `-q`. The exit code is 0 if everything passes, 1 if anything fails or is
+  `--no-history`, `--no-track-info`, `-q`. The exit code is 0 if everything passes, 1 if anything fails or is
   borderline, and 2 on errors.
 
 ## Verdicts
@@ -74,6 +92,40 @@ on the bitrate. That "cliff" survives any later re-encoding or conversion to los
 5. The slices vote. The agreed cut-off is mapped to a bitrate class. The declared format and
    bitrate are then compared with what the audio shows.
 
+### Lossless files
+FLAC, WAV, AIFF and ALAC get extra checks:
+
+| Lossless check | Meaning |
+|---|---|
+| genuine | no sign of a lossy source, upsampling or padding |
+| FAKE lossless (lossy source) | encoder cut-off below 320 kbps class: it was made from an MP3/AAC |
+| probably not lossless | the highs stop exactly where 320 kbps encoders cut (or the master had a steep 20 kHz filter) |
+| upsampled | 44.1/48 kHz audio in a 88.2/96/192 kHz file |
+| padded bit depth | e.g. only 16 of 24 bits used: the lowest bits are zero everywhere |
+
+### Track info and mix report
+These are estimates, like in any DJ software. Fabl and similar sites use the same kinds of methods.
+
+- **Tempo**: spectral-flux onsets of a mono copy at ~11 kHz, autocorrelation, and a comb over 8 beats
+  with a mild preference for 120 BPM. The tempo is doubled when the off-beats are as strong as the beats
+  (so drum & bass reads 174, not 87). The period is then refined from the autocorrelation peaks.
+  Half/double-tempo mistakes are still possible.
+- **Key**: peak-picked chroma (55 Hz–2 kHz, A = 440 Hz) matched against Krumhansl–Kessler profiles
+  for the 24 keys, then given as a Camelot code. Relative major/minor mix-ups can happen; they have
+  the same Camelot number and still mix. Tempo and key use the first 10 minutes.
+- **Energy (1–10) / mood** (Happy, Aggressive, Relaxed, Sad): a heuristic from loudness, brightness,
+  beat clarity, tempo and major/minor. Not a trained model.
+- **Loudness**: BS.1770 integrated LUFS (K-weighting, 400 ms blocks, −70 LUFS and −10 LU gates).
+  It matches FFmpeg's `ebur128` within 0.1 LU.
+- **True peak**: 4× oversampled (16-tap windowed-sinc interpolation per phase). It is flagged when above −1 dBTP.
+- **Dynamics**: the peak-to-loudness ratio (PLR). **Stereo**: width (side energy share), L/R correlation,
+  and the share of 400 ms blocks with negative correlation. Over 10 % means parts will drop out in mono.
+- **Frequency balance**: the energy shares of bass (20–250 Hz), mids (250 Hz–4 kHz) and highs.
+
+Not included: genre (Fabl uses a trained 400-style model), record-label matching and AI-music
+detection. These need large trained models or server-side databases.
+
+### Calibration
 Measured cut-offs for LAME CBR (calibration): 128k → 16.8 kHz, 160k → 17.4, 192k → 18.9,
 224/256k → 19.6, 320k → 20.2 kHz. Lossless 44.1 kHz audio reaches ~21.5–22 kHz.
 
@@ -92,10 +144,13 @@ Measured cut-offs for LAME CBR (calibration): 128k → 16.8 kHz, 160k → 17.4, 
 |---|---|
 | `index.html`, `web/app.js` | the web page |
 | `web/core.js` | analysis (a port of the Python reference that gives the same results) |
+| `web/features.js` | tempo, key, energy, loudness, mix report (a port of `track_features.py`) |
+| `web/explain.js`, `web/trackinfo.js` | the plain-language explanation and the track info panel |
 | `web/probe.js` | header parsing (codec, native sample rate, declared bitrate) + WAV/AIFF decoding |
 | `web/worker.js` | runs the analysis off the main thread |
 | `web/test.mjs` | parity test: `node web/test.mjs <folder with audio>` compares web and Python results |
 | `audio_quality_checker.py` | desktop CLI and the reference analysis |
+| `track_features.py` | reference tempo / key / energy / loudness / mix report |
 | `aqc_gui.py`, `*.bat` | desktop GUI and Windows launchers |
 
 ## Publishing on GitHub Pages
