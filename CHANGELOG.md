@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.2
+- **ALAC in every browser.** The page now decodes Apple Lossless itself (`web/alac.js`), so ALAC
+  files work in Firefox, Chrome and Edge, not only Safari. The output is bit-identical to FFmpeg's
+  decoder (`web/test.mjs` checks this).
+- Long ALAC files (and Quick mode) are sampled instead of decoded whole.
+
 ## 1.2.1
 - Mass checks: a **Now checking** strip above the list shows the files being checked, with progress,
   wherever they are in a long list. Click one to jump to its row.

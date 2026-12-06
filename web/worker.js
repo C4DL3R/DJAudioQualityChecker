@@ -1,14 +1,20 @@
 // Runs the analysis off the main thread. The page decodes the audio (decodeAudioData
 // only exists there) and sends the PCM here.
-import { analysePCM } from "./core.js?v=1.2.1";
+import { analysePCM } from "./core.js?v=1.2.2";
+import { decodeAlac, parseAlac } from "./alac.js?v=1.2.2";
 
 const VIEW_ROWS = 512;       // spectrogram rows kept for display
 const VIEW_COLS = 600;       // max spectrogram columns kept for display
 const RANGE_DB = 120;
 
 self.onmessage = ({ data }) => {
-  const { id, path, channels, meta, opts } = data;
+  const { id, path, meta, opts, alac } = data;
   try {
+    let channels = data.channels;
+    if (alac) {                     // ALAC: decoded here, since browsers can't (see alac.js)
+      channels = decodeAlac(alac.bytes, parseAlac(alac.bytes), alac.segments);
+      self.postMessage({ id, stage: "analysing" });
+    }
     let last = 0;
     const progress = (p) => {
       if (p - last >= 0.02 || p === 1) { last = p; self.postMessage({ id, progress: p }); }

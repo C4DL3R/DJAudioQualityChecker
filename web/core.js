@@ -6,9 +6,9 @@
 // Input: decoded PCM (one Float32Array per channel) at the file's native sample
 // rate, plus metadata from probe.js. Output: the same result fields as the
 // Python Result dataclass (snake_case, so CSV files from both match).
-import { trackFeatures } from "./features.js?v=1.2.1";
+import { trackFeatures } from "./features.js?v=1.2.2";
 
-export const VERSION = "1.2.1";
+export const VERSION = "1.2.2";
 
 // ---- analysis parameters (same names/values as the Python constants) ----
 export const FFT_SIZE = 8192;

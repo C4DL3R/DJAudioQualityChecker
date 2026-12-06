@@ -50,7 +50,7 @@ import numpy as np
 
 from track_features import TrackFeatures
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 AUDIO_EXTENSIONS = {
     ".mp3", ".mp2", ".flac", ".wav", ".wave", ".aif", ".aiff", ".aifc", ".m4a",

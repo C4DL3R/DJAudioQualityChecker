@@ -1,8 +1,9 @@
 // Audio Quality Checker - page logic. Everything stays in the browser.
-import { DEFAULT_MIN_CUTOFF_HZ, LOSSLESS_CHECK_LABELS, VERSION, fmtPy, toCSV } from "./core.js?v=1.2.1";
-import { explainHTML } from "./explain.js?v=1.2.1";
-import { camelotCompatible, camelotOrder, fmtBpm, shortKey, trackHTML } from "./trackinfo.js?v=1.2.1";
-import { AUDIO_EXTENSIONS, declaredKbps, decodePCM, decodePCMSegments, extOf, planSegments, probe, sampleFile } from "./probe.js?v=1.2.1";
+import { DEFAULT_MIN_CUTOFF_HZ, LOSSLESS_CHECK_LABELS, VERSION, fmtPy, toCSV } from "./core.js?v=1.2.2";
+import { explainHTML } from "./explain.js?v=1.2.2";
+import { camelotCompatible, camelotOrder, fmtBpm, shortKey, trackHTML } from "./trackinfo.js?v=1.2.2";
+import { parseAlac } from "./alac.js?v=1.2.2";
+import { AUDIO_EXTENSIONS, declaredKbps, decodePCM, decodePCMSegments, extOf, planSegments, probe, sampleFile } from "./probe.js?v=1.2.2";
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -147,7 +148,13 @@ async function decode(file, quick) {
   let segments = quick ? planSegments(dur, ...QUICK_SEGMENTS) : dur > LONG_SECONDS ? planSegments(dur, ...LONG_SEGMENTS) : null;
   let channels, sampleRate, maxSeconds = null;
 
-  if (info.pcm) {
+  let alac = null;
+  if (info.codec === "alac") {
+    const cfg = parseAlac(u8);                        // decoded in the worker (alac.js)
+    if (!cfg) throw new Error("no ALAC audio track found in this file");
+    sampleRate = cfg.sampleRate;
+    alac = { bytes: u8, segments, seconds: cfg.packets * cfg.frameLength / cfg.sampleRate };
+  } else if (info.pcm) {
     sampleRate = info.sampleRate;
     channels = segments ? decodePCMSegments(u8, info.pcm, sampleRate, segments) : decodePCM(u8, info.pcm);
   } else {
@@ -168,18 +175,18 @@ async function decode(file, quick) {
     notes.push(quick ? `Quick mode: analysed ${n} × ${len} s spread over the track`
       : `Long file (${Math.round(dur / 60)} min): analysed ${n} × ${len} s spread over the track`);
   }
-  const decodedSeconds = channels[0].length / sampleRate;
+  const decodedSeconds = alac ? (dur || alac.seconds) : channels[0].length / sampleRate;
   const duration = segments || !dur ? (dur || decodedSeconds) : decodedSeconds;
-  return { channels, sampleRate, info, notes, duration, fileSize: u8.length, maxSeconds };
+  return { channels, alac, sampleRate, info, notes, duration, fileSize: u8.length, maxSeconds };
 }
 
 // ------------------------------------------------------------------ analysis
 function newWorker() {
-  return new Worker(new URL("./worker.js?v=1.2.1", import.meta.url), { type: "module" });
+  return new Worker(new URL("./worker.js?v=1.2.2", import.meta.url), { type: "module" });
 }
 
 /** Run the analysis in lane k's worker. A worker that crashes or stops responding is replaced. */
-function analyseIn(k, item, channels, meta, maxSeconds) {
+function analyseIn(k, item, dec, meta) {
   const worker = workers[k];
   const features = $("#trackInfo").checked;
   return new Promise((resolve) => {
@@ -215,10 +222,10 @@ function analyseIn(k, item, channels, meta, maxSeconds) {
     worker.addEventListener("message", onMsg);
     worker.addEventListener("error", onErr);
     arm();
-    item.stage = "analysing"; item.progress = 0.3; updateRow(item);
-    worker.postMessage({ id: item.id, path: item.path, channels, meta,
-      opts: { minCutoff: minCutoff(), maxSeconds, features } },
-      channels.map((c) => c.buffer));
+    if (!dec.alac) { item.stage = "analysing"; item.progress = 0.3; updateRow(item); }
+    const transfer = dec.alac ? [dec.alac.bytes.buffer] : dec.channels.map((c) => c.buffer);
+    worker.postMessage({ id: item.id, path: item.path, channels: dec.channels, alac: dec.alac, meta,
+      opts: { minCutoff: minCutoff(), maxSeconds: dec.maxSeconds, features } }, transfer);
   });
 }
 
@@ -234,7 +241,7 @@ async function processItem(item, k) {
       channels: info.channels || dec.channels.length, bitsPerSample: info.bitsPerSample,
       declaredBitrateKbps: declaredKbps(info, dec.fileSize, dec.duration), duration: dec.duration,
     };
-    const out = await analyseIn(k, item, dec.channels, meta, dec.maxSeconds);
+    const out = await analyseIn(k, item, dec, meta);
     if (out.error) throw new Error(out.error);
     result = out.result; view = out.view;
     result.notes.push(...dec.notes);

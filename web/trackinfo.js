@@ -1,5 +1,5 @@
 // Audio Quality Checker - track info (tempo, key, energy, mood) and mix report, as HTML.
-import { fmtPy } from "./core.js?v=1.2.1";
+import { fmtPy } from "./core.js?v=1.2.2";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 

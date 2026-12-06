@@ -36,8 +36,9 @@ The analysis runs **in your browser**: nothing is uploaded.
 - Files longer than 20 minutes are sampled at 8 points.
 - **History** keeps every check in this browser.
 
-Chrome, Edge and Firefox decode MP3, FLAC, WAV, AIFF, AAC/M4A, Ogg Vorbis and Opus.
-ALAC needs Safari. For WMA, MP2, APE and similar formats use the desktop version.
+Chrome, Edge, Firefox and Safari decode MP3, FLAC, WAV, AIFF, ALAC, AAC/M4A, Ogg Vorbis and Opus.
+(ALAC is decoded by the page itself, since most browsers can't.) For WMA, MP2, APE and similar formats
+use the desktop version.
 
 To run the page locally: `python -m http.server` in this folder, then open http://localhost:8000.
 Opening `index.html` directly from disk won't work, because browsers block module workers on `file://`.
@@ -144,6 +145,7 @@ Measured cut-offs for LAME CBR (calibration): 128k → 16.8 kHz, 160k → 17.4, 
 |---|---|
 | `index.html`, `web/app.js` | the web page |
 | `web/core.js` | analysis (a port of the Python reference that gives the same results) |
+| `web/alac.js` | ALAC (Apple Lossless) decoder, bit-identical to FFmpeg's |
 | `web/features.js` | tempo, key, energy, loudness, mix report (a port of `track_features.py`) |
 | `web/explain.js`, `web/trackinfo.js` | the plain-language explanation and the track info panel |
 | `web/probe.js` | header parsing (codec, native sample rate, declared bitrate) + WAV/AIFF decoding |

@@ -243,13 +243,13 @@
     <h3>Limits</h3>
     <p>A steep mastering filter at ~20 kHz looks the same as a 320 kbps encode (both pass). Codecs that keep the full band
       (Opus, Vorbis q6+, some AAC) can look lossless, which is fine for “≥ 320 kbps quality?”. Masters hard-filtered at
-      ~16 kHz fail with the reason shown; check the spectrogram if provenance matters. ALAC, AIFF-C and WMA depend on the
-      browser (Safari decodes ALAC; WMA needs the desktop version).</p>
+      ~16 kHz fail with the reason shown; check the spectrogram if provenance matters. ALAC is decoded by this page
+      itself, so it works in every browser; AIFF-C depends on the browser, and WMA needs the desktop version.</p>
   </details>
 </main>
 <div id="flash" hidden></div>
 <footer>Runs in your browser; nothing is uploaded. · <a id="repo" href="README.md">source &amp; docs</a> · <a id="ver" href="CHANGELOG.md">v</a></footer>
 
-<script type="module" src="web/app.js?v=1.2.1"></script>
+<script type="module" src="web/app.js?v=1.2.2"></script>
 </body>
 </html>

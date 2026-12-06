@@ -4,8 +4,8 @@ The tool checks whether audio files are really at least 320 kbps MP3 quality. It
 low-pass "cliff" that lossy encoders leave in the spectrum. Start with README.md.
 
 There are two front ends, and both must give the same results:
-- **Web** (GitHub Pages): `index.html`, `web/app.js` (UI), `web/worker.js`, `web/core.js` (analysis)
-  and `web/probe.js` (headers + WAV/AIFF decoding). It runs fully in the browser and uploads nothing.
+- **Web** (GitHub Pages): `index.html`, `web/app.js` (UI), `web/worker.js`, `web/core.js` (analysis),
+  `web/probe.js` (headers + WAV/AIFF decoding) and `web/alac.js` (ALAC decoder, runs in the worker). It runs fully in the browser and uploads nothing.
 - **Desktop**: `audio_quality_checker.py` (CLI + analysis; FFmpeg decodes) and `aqc_gui.py` (Tk GUI).
 - Track info / mix report: `track_features.py` (reference, streams) and `web/features.js` (its port).
   UI texts live in `web/explain.js` and `web/trackinfo.js`.

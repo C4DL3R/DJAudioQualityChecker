@@ -32,6 +32,7 @@ if (stale.length) {
 }
 const { analysePCM } = await import(`./core.js?v=${version}`);
 const { AUDIO_EXTENSIONS, declaredKbps, decodePCM, extOf, probe } = await import(`./probe.js?v=${version}`);
+const { decodeAlac, parseAlac } = await import(`./alac.js?v=${version}`);
 const args = process.argv.slice(2);
 if (!args.length) {
   console.error("usage: node web/test.mjs <folder or audio files...>");
@@ -104,6 +105,20 @@ for (const f of files) {
         for (let i = 0; i < n; i++) maxd = Math.max(maxd, Math.abs(mine[c][i] - theirs[c][i]));
       }
       if (maxd > 1e-6) fail(name, `PCM decode differs from ffmpeg (max diff ${maxd})`);
+    }
+  }
+  // the browser path for ALAC (web/alac.js): must be bit-identical to ffmpeg
+  if (info.codec === "alac" && info.channels <= 2) {
+    const cfg = parseAlac(u8);
+    if (!cfg) fail(name, "alac.js found no ALAC track");
+    else {
+      const mine = decodeAlac(u8, cfg), theirs = ffmpegDecode(f, info.channels);
+      let diffs = 0;
+      for (let c = 0; c < theirs.length; c++) {
+        if (mine[c].length !== theirs[c].length) fail(name, `ALAC length ${mine[c].length} != ${theirs[c].length}`);
+        for (let i = 0; i < Math.min(mine[c].length, theirs[c].length); i++) if (mine[c][i] !== theirs[c][i]) diffs++;
+      }
+      if (diffs) fail(name, `ALAC decode differs from ffmpeg in ${diffs} samples`);
     }
   }
   // core.js with the same PCM and metadata the Python tool saw
