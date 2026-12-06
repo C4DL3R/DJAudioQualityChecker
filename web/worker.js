@@ -1,6 +1,6 @@
 // Runs the analysis off the main thread. The page decodes the audio (decodeAudioData
 // only exists there) and sends the PCM here.
-import { analysePCM } from "./core.js";
+import { analysePCM } from "./core.js?v=1.2.1";
 
 const VIEW_ROWS = 512;       // spectrogram rows kept for display
 const VIEW_COLS = 600;       // max spectrogram columns kept for display
@@ -14,7 +14,7 @@ self.onmessage = ({ data }) => {
       if (p - last >= 0.02 || p === 1) { last = p; self.postMessage({ id, progress: p }); }
     };
     const { result, spectrogram, meanSpectrum } = analysePCM(path, channels, meta,
-      { ...opts, keepSpectrogram: true, progress });
+      { ...opts, keepSpectrogram: true, progress, stage: (stage) => self.postMessage({ id, stage }) });
     const view = spectrogram ? compactView(spectrogram, meanSpectrum, result.sample_rate) : null;
     self.postMessage({ id, result, view }, view ? [view.img.buffer, view.mean.buffer] : []);
   } catch (e) {

@@ -1,8 +1,8 @@
 // Audio Quality Checker - page logic. Everything stays in the browser.
-import { DEFAULT_MIN_CUTOFF_HZ, LOSSLESS_CHECK_LABELS, VERSION, fmtPy, toCSV } from "./core.js";
-import { explainHTML } from "./explain.js";
-import { camelotCompatible, camelotOrder, fmtBpm, shortKey, trackHTML } from "./trackinfo.js";
-import { AUDIO_EXTENSIONS, declaredKbps, decodePCM, decodePCMSegments, extOf, planSegments, probe, sampleFile } from "./probe.js";
+import { DEFAULT_MIN_CUTOFF_HZ, LOSSLESS_CHECK_LABELS, VERSION, fmtPy, toCSV } from "./core.js?v=1.2.1";
+import { explainHTML } from "./explain.js?v=1.2.1";
+import { camelotCompatible, camelotOrder, fmtBpm, shortKey, trackHTML } from "./trackinfo.js?v=1.2.1";
+import { AUDIO_EXTENSIONS, declaredKbps, decodePCM, decodePCMSegments, extOf, planSegments, probe, sampleFile } from "./probe.js?v=1.2.1";
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -10,7 +10,10 @@ const kHz = (hz) => `${fmtPy(hz / 1000, 1)} kHz`;
 
 const HISTORY_KEY = "aqc-history-v1";
 const HISTORY_MAX = 5000;
-const VIEW_CACHE = 150;              // spectrograms kept in memory (most recent)
+const VIEW_CACHE = 150;
+const DECODE_TIMEOUT_MS = 180000;     // give up on a file the browser can't decode in 3 min
+const WORKER_TIMEOUT_MS = 120000;     // a worker that sends nothing for 2 min has crashed (out of memory)
+const STAGE_TEXT = { decoding: "decoding", analysing: "analysing", features: "track info" };              // spectrograms kept in memory (most recent)
 const LONG_SECONDS = 20 * 60;        // longer files are sampled instead of decoded whole
 const LONG_SEGMENTS = [8, 60];       // ... 8 x 60 s spread over the track
 const QUICK_SEGMENTS = [3, 30];      // Quick mode: 3 x 30 s
@@ -111,14 +114,21 @@ function minCutoff() {
   return Number.isFinite(v) && v > 10 && v < 30 ? v * 1000 : DEFAULT_MIN_CUTOFF_HZ;
 }
 
+function withTimeout(promise, ms) {
+  let t;
+  const timer = new Promise((_, rej) => { t = setTimeout(() => rej(Object.assign(new Error("timeout"), { timeout: true })), ms); });
+  return Promise.race([promise, timer]).finally(() => clearTimeout(t));
+}
+
 async function decodeWithBrowser(bytes, rate, label) {
   const Ctx = self.OfflineAudioContext || self.webkitOfflineAudioContext;
   let ctx;
   try { ctx = new Ctx(1, 1, rate || 48000); } catch { ctx = new Ctx(1, 1, 48000); rate = 0; }
   let ab;
   try {
-    ab = await ctx.decodeAudioData(bytes);
-  } catch {
+    ab = await withTimeout(ctx.decodeAudioData(bytes), DECODE_TIMEOUT_MS);
+  } catch (e) {
+    if (e && e.timeout) throw new Error(`the browser stopped responding while decoding this ${label} file`);
     throw new Error(`this browser can't decode ${label} files (another browser may; the desktop version reads every format)`);
   }
   const channels = [];
@@ -164,46 +174,74 @@ async function decode(file, quick) {
 }
 
 // ------------------------------------------------------------------ analysis
-function analyseIn(worker, item, channels, meta, maxSeconds) {
+function newWorker() {
+  return new Worker(new URL("./worker.js?v=1.2.1", import.meta.url), { type: "module" });
+}
+
+/** Run the analysis in lane k's worker. A worker that crashes or stops responding is replaced. */
+function analyseIn(k, item, channels, meta, maxSeconds) {
+  const worker = workers[k];
+  const features = $("#trackInfo").checked;
   return new Promise((resolve) => {
+    let watchdog;
+    const finish = (data, broken) => {
+      clearTimeout(watchdog);
+      worker.removeEventListener("message", onMsg);
+      worker.removeEventListener("error", onErr);
+      if (broken) { worker.terminate(); workers[k] = newWorker(); }
+      resolve(data);
+    };
+    const arm = () => {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => finish({ error: "the analysis stopped responding (out of memory?)" }, true), WORKER_TIMEOUT_MS);
+    };
+    const onErr = (e) => { e.preventDefault?.(); finish({ error: `the analysis crashed${e.message ? ": " + e.message : ""}` }, true); };
     const onMsg = ({ data }) => {
       if (data.id !== item.id) return;
-      if (data.progress !== undefined && !data.result && !data.error) {
-        item.progress = 0.4 + 0.6 * data.progress;
+      arm();
+      if (data.stage) {
+        item.stage = data.stage;
+        if (data.stage === "features") item.progress = 0.75;
         updateRow(item);
         return;
       }
-      worker.removeEventListener("message", onMsg);
-      resolve(data);
+      if (data.progress !== undefined && !data.result && !data.error) {
+        item.progress = 0.3 + (features ? 0.45 : 0.7) * data.progress;
+        updateRow(item);
+        return;
+      }
+      finish(data, false);
     };
     worker.addEventListener("message", onMsg);
+    worker.addEventListener("error", onErr);
+    arm();
+    item.stage = "analysing"; item.progress = 0.3; updateRow(item);
     worker.postMessage({ id: item.id, path: item.path, channels, meta,
-      opts: { minCutoff: minCutoff(), maxSeconds, features: $("#trackInfo").checked } },
+      opts: { minCutoff: minCutoff(), maxSeconds, features } },
       channels.map((c) => c.buffer));
   });
 }
 
-async function processItem(item, worker) {
-  item.state = "working"; item.progress = 0.05;
+async function processItem(item, k) {
+  item.state = "working"; item.progress = 0.03; item.stage = "decoding";
   updateRow(item);
   let result, view = null;
   try {
     const dec = await decode(item.file, $("#quick").checked);
-    item.progress = 0.4; updateRow(item);
     const info = dec.info;
     const meta = {
       codec: info.codec, container: info.container, sampleRate: dec.sampleRate,
       channels: info.channels || dec.channels.length, bitsPerSample: info.bitsPerSample,
       declaredBitrateKbps: declaredKbps(info, dec.fileSize, dec.duration), duration: dec.duration,
     };
-    const out = await analyseIn(worker, item, dec.channels, meta, dec.maxSeconds);
+    const out = await analyseIn(k, item, dec.channels, meta, dec.maxSeconds);
     if (out.error) throw new Error(out.error);
     result = out.result; view = out.view;
     result.notes.push(...dec.notes);
   } catch (e) {
     result = errorResult(item, e);
   }
-  item.result = result; item.view = view; item.state = "done";
+  item.result = result; item.view = view; item.state = "done"; item.stage = null;
   trimViews();
   addHistory(result);
   batch.done++;
@@ -219,17 +257,26 @@ async function run() {
   $("#stop").hidden = false;
   scheduleStatus();
   const lane = async (k) => {
-    if (!workers[k]) workers[k] = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+    if (!workers[k]) workers[k] = newWorker();
     for (;;) {
       if (stopRequested) return;
       const item = items.find((i) => i.state === "queued");
       if (!item) return;
       item.state = "working";
-      await processItem(item, workers[k]);
+      try {
+        await processItem(item, k);
+      } catch (e) {                     // never let one file stop the whole run
+        console.error(e);
+        item.result = errorResult(item, e); item.state = "done"; item.stage = null;
+        batch.done++; updateRow(item); scheduleStatus();
+      }
     }
   };
   try {
     await Promise.all(Array.from({ length: JOBS }, (_, k) => lane(k)));
+  } catch (e) {
+    console.error(e);
+    flash(`Checking stopped: ${e.message || e}`);
   } finally {
     running = false;
     $("#stop").hidden = true;
@@ -331,12 +378,20 @@ function fileCell(item, badges = "") {
   return `<td class="file" title="${esc(item.path)}"><div class="fn">${esc(item.name)}${badges}</div>${item.dir ? `<div class="dir">${esc(item.dir)}</div>` : ""}</td>`;
 }
 
+function progHTML(item) {
+  const pct = Math.round(item.progress * 100);
+  return `<div class="stage"><div class="prog${item.stage === "decoding" || item.stage === "features" ? " busy" : ""}"><i style="width:${pct}%"></i></div>`
+    + `<span>${STAGE_TEXT[item.stage] || "starting"} · ${pct}%</span></div>`;
+}
+
 function rowHTML(item) {
   const r = item.result;
   if (!r) {
-    const label = item.state === "working" ? "checking" : "queued";
-    return `<td><span class="pill wait">${label}</span></td>${fileCell(item)}
-      <td colspan="${COLS.length - 2}">${item.state === "working" ? `<div class="prog"><i style="width:${(item.progress * 100).toFixed(0)}%"></i></div>` : ""}</td>`;
+    if (item.state !== "working") {
+      return `<td><span class="pill wait">queued</span></td>${fileCell(item)}<td colspan="${COLS.length - 2}"></td>`;
+    }
+    return `<td><span class="pill wait on">checking</span></td>${fileCell(item)}
+      <td colspan="${COLS.length - 2}">${progHTML(item)}</td>`;
   }
   if (r.verdict === "ERROR") {
     return `<td><span class="pill ERROR">ERROR</span></td>${fileCell(item)}<td colspan="${COLS.length - 2}" class="dim">${esc(r.error)}</td>`;
@@ -370,9 +425,11 @@ function render() {
     : `<tr class="empty"><td colspan="${COLS.length}">No files match this filter.</td></tr>`;
   placeDetail();
   updateStatus();
+  renderActive();
 }
 
 function updateRow(item) {
+  scheduleActive();
   const tr = document.querySelector(`#results tbody tr[data-id="${item.id}"]`);
   if (tr) tr.innerHTML = rowHTML(item);
   else if (matchesFilter(item) && !document.querySelector("#results tbody tr[data-id]")) render();
@@ -437,6 +494,31 @@ function select(id) {
   if (it?.view) drawSpectrogram($("#spec"), it.view, it.result);   // width may have changed
   document.querySelector(`#results tr[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" });
 }
+
+// ------------------------------------------------------------------ "now checking" strip
+// Shows the files being checked at the top, wherever they are in a long list.
+let activeQueued = false;
+function scheduleActive() {
+  if (activeQueued) return;
+  activeQueued = true;
+  requestAnimationFrame(() => { activeQueued = false; renderActive(); });
+}
+
+function renderActive() {
+  const box = $("#active");
+  const working = items.filter((i) => i.state === "working");
+  box.hidden = !working.length;
+  box.innerHTML = working.map((i) => `<button class="act" data-id="${i.id}" title="${esc(i.path)} – show in the list">`
+    + `<span class="fn">${esc(i.name)}</span>${progHTML(i)}</button>`).join("");
+}
+
+$("#active").addEventListener("click", (e) => {
+  const b = e.target.closest(".act");
+  const tr = b && document.querySelector(`#results tbody tr[data-id="${b.dataset.id}"]`);
+  if (!tr) return;
+  tr.scrollIntoView({ block: "center", behavior: "smooth" });
+  tr.classList.add("flash"); setTimeout(() => tr.classList.remove("flash"), 1200);
+});
 
 // ------------------------------------------------------------------ status, filters
 let statusQueued = false;

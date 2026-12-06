@@ -21,6 +21,8 @@ There are two front ends, and both must give the same results:
 4. Keep the page static: no build step and no external CDN. It has to work from GitHub Pages
    and from `python -m http.server`. Module workers don't load from `file://`.
 5. Bump `VERSION`, `__version__` in the .py file, `VERSION` in `web/core.js` and CHANGELOG.md together.
+   Also change the `?v=` on every relative import in `index.html` and `web/*.js` (cache busting);
+   `web/test.mjs` fails if any of them differs from `VERSION`.
 
 ## Making test files
 Generate them with ffmpeg in a scratch folder, e.g. pink noise → FLAC (lossless), then encode

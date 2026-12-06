@@ -4,7 +4,7 @@
 // Line-by-line port of track_features.py (the reference). The Python version streams;
 // this one gets the whole decoded track, with the same results.
 // Change both together and run `node web/test.mjs <folder>`.
-import { makeFFT, pyRound } from "./core.js";
+import { makeFFT, pyRound } from "./core.js?v=1.2.1";
 
 // ---- tempo and key ----------------------------------------------------------
 export const ANALYSIS_RATE = 11025;

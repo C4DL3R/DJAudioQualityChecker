@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.1
+- Mass checks: a **Now checking** strip above the list shows the files being checked, with progress,
+  wherever they are in a long list. Click one to jump to its row.
+- Each file shows its stage (decoding, analysing, track info) and percentage.
+- A file the browser can't decode, or an analysis that crashes (e.g. out of memory), now becomes an
+  ERROR instead of stopping the run. The crashed worker is replaced.
+- Script URLs carry the version (`?v=1.2.1`), so after an update the browser can't mix old cached
+  scripts with new ones.
+
 ## 1.2.0
 - **Mass checks** in the web version. Drop a whole folder (or several) and files are checked in
   parallel, with overall progress, files/s and time left.

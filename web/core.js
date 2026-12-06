@@ -6,9 +6,9 @@
 // Input: decoded PCM (one Float32Array per channel) at the file's native sample
 // rate, plus metadata from probe.js. Output: the same result fields as the
 // Python Result dataclass (snake_case, so CSV files from both match).
-import { trackFeatures } from "./features.js";
+import { trackFeatures } from "./features.js?v=1.2.1";
 
-export const VERSION = "1.2.0";
+export const VERSION = "1.2.1";
 
 // ---- analysis parameters (same names/values as the Python constants) ----
 export const FFT_SIZE = 8192;
@@ -546,7 +546,8 @@ export function newResult(path, meta = {}) {
 /**
  * Analyse decoded PCM.
  * meta: {codec, container, sampleRate, channels, bitsPerSample, declaredBitrateKbps, duration}
- * opts: {minCutoff, maxSeconds, keepSpectrogram, progress, features (default true)}
+ * opts: {minCutoff, maxSeconds, keepSpectrogram, progress, stage, features (default true)}
+ *   progress(p): 0..1 while computing spectra; stage(name): called with "features" before the track info
  * Returns {result, spectrogram, meanSpectrum}
  */
 export function analysePCM(path, channels, meta, opts = {}) {
@@ -565,7 +566,10 @@ export function analysePCM(path, channels, meta, opts = {}) {
     for (const c of chs) for (let i = 0; i < c.length; i++) orBits |= Math.round(c[i] * 8388608);
     const sd = computeSpectra(chs, res.sample_rate, { keepSpectrogram: !!opts.keepSpectrogram, progress: opts.progress });
     res.analysed_s = pyRound(sd.analysedSeconds, 1);
-    if (opts.features !== false) Object.assign(res, trackFeatures(chs, res.sample_rate));
+    if (opts.features !== false) {
+      if (opts.stage) opts.stage("features");
+      Object.assign(res, trackFeatures(chs, res.sample_rate));
+    }
     spectrogram = sd.spectrogram;
     meanSpectrum = meanOfBlocks(sd);
     const slices = groupBlocks(sd);

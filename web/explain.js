@@ -1,5 +1,5 @@
 // Audio Quality Checker - plain-language explanation of a single result (HTML).
-import { BORDERLINE_CUTOFF_HZ, CLIFF_MIN_DROP_DB, LOSSLESS_CHECK_LABELS, QUIET_PRECLIFF_DB, fmtPy, isLosslessCodec } from "./core.js";
+import { BORDERLINE_CUTOFF_HZ, CLIFF_MIN_DROP_DB, LOSSLESS_CHECK_LABELS, QUIET_PRECLIFF_DB, fmtPy, isLosslessCodec } from "./core.js?v=1.2.1";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const kHz = (hz) => `${fmtPy(hz / 1000, 1)} kHz`;

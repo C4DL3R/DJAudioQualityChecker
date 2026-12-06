@@ -14,10 +14,24 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, statSync } from "no
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { analysePCM } from "./core.js";
-import { AUDIO_EXTENSIONS, declaredKbps, decodePCM, extOf, probe } from "./probe.js";
-
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+// Cache busting: every relative import in the page carries ?v=<VERSION>. They must all match,
+// or browsers mix old cached modules with new ones (and load two copies of a module).
+const version = readFileSync(join(root, "VERSION"), "utf8").trim();
+const stale = [];
+for (const f of ["index.html", ...readdirSync(join(root, "web")).filter((n) => n.endsWith(".js")).map((n) => "web/" + n)]) {
+  const src = readFileSync(join(root, f), "utf8");
+  for (const m of src.matchAll(/(?:from |new URL\(|src=)"(\.\/[\w]+\.js|web\/app\.js)(\?v=[\d.]+)?"/g)) {
+    if (m[2] !== `?v=${version}`) stale.push(`${f}: ${m[0]}`);
+  }
+}
+if (stale.length) {
+  console.error(`imports without ?v=${version}:\n  ${stale.join("\n  ")}`);
+  process.exit(1);
+}
+const { analysePCM } = await import(`./core.js?v=${version}`);
+const { AUDIO_EXTENSIONS, declaredKbps, decodePCM, extOf, probe } = await import(`./probe.js?v=${version}`);
 const args = process.argv.slice(2);
 if (!args.length) {
   console.error("usage: node web/test.mjs <folder or audio files...>");

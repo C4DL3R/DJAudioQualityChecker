@@ -74,6 +74,18 @@
   #overall { flex: 0 0 min(320px, 40%); max-width: none; height: 4px; }
   .prog { height: 2px; background: var(--line); border-radius: 2px; overflow: hidden; max-width: 360px; }
   .prog i { display: block; height: 100%; background: var(--hot); transition: width .2s; }
+  .stage { display: flex; align-items: center; gap: .6rem; font-size: 11px; color: var(--dim); }
+  .stage .prog { flex: 1; height: 4px; }
+  .stage span { white-space: nowrap; min-width: 8.5em; }
+  .prog.busy i { background-image: linear-gradient(90deg, transparent 0, rgba(255,255,255,.45) 50%, transparent 100%);
+    background-size: 60px 100%; background-repeat: no-repeat; animation: busy 1.1s linear infinite; }
+  @keyframes busy { from { background-position: -60px 0; } to { background-position: 400px 0; } }
+  .pill.wait.on { color: var(--hot); }
+  #active { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: .4rem; margin-top: .6rem; }
+  #active .act { all: unset; cursor: pointer; display: block; padding: .35rem .6rem; border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
+  #active .act:hover { border-color: var(--hot); }
+  #active .fn { display: block; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: .2rem; }
+  #results tr.flash td { background: color-mix(in srgb, var(--hot) 18%, transparent); transition: background .3s; }
   tr.detailrow > td { padding: 0 0 1rem; border-bottom: 1px solid var(--line); }
   #detail { margin-top: .6rem; border: 1px solid var(--line); border-radius: 14px; padding: 1.2rem 1.3rem; background: var(--panel); }
   #detail .head { display: flex; align-items: baseline; gap: .8rem; flex-wrap: wrap; }
@@ -176,6 +188,7 @@
     </div>
   </div>
   <div id="status"><div id="overall" class="prog" hidden><i></i></div><span id="overallText"></span></div>
+  <div id="active" hidden></div>
   <table id="results" hidden><thead></thead><tbody></tbody></table>
 
   <div id="detailHome"><section id="detail" hidden>
@@ -237,6 +250,6 @@
 <div id="flash" hidden></div>
 <footer>Runs in your browser; nothing is uploaded. · <a id="repo" href="README.md">source &amp; docs</a> · <a id="ver" href="CHANGELOG.md">v</a></footer>
 
-<script type="module" src="web/app.js"></script>
+<script type="module" src="web/app.js?v=1.2.1"></script>
 </body>
 </html>
