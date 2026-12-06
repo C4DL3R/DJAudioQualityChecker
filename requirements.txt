@@ -1,0 +1,5 @@
+numpy>=1.24
+# optional: spectrogram plots (--plot) and the plot pane in the GUI
+matplotlib>=3.7
+# optional: drag & drop of files/folders onto the GUI window
+# tkinterdnd2>=0.4

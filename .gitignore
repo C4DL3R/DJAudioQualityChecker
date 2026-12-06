@@ -1,0 +1,28 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# local results (CLI/GUI history, exports, plots)
+history.jsonl
+*.csv
+plots/
+
+# never commit music: test files belong outside the repo
+*.mp3
+*.mp2
+*.flac
+*.wav
+*.aif
+*.aiff
+*.m4a
+*.aac
+*.ogg
+*.oga
+*.opus
+*.wma
+*.wv
+*.ape
+
+.DS_Store
+Thumbs.db
